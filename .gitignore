@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+release/
+out/
+
+# Local third-party sample media assets (keep repo clean & copyright-safe)
+assets/
+echoframe_jensen_standalone.html
+
+# OS, bytecode & logs
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*

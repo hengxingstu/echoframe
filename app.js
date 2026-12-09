@@ -1,0 +1,1406 @@
+/**
+ * EchoFrame — Application Controller
+ * Pure client-side interactive video & bilingual subtitle learning workspace.
+ * Zero AI dependency.
+ */
+
+(() => {
+  const Core = window.EchoFrameCore;
+  const Demo = window.EchoFrameDemo;
+
+  const STORAGE_SAVED_KEY = "echoframe_saved_words_v1";
+  const STORAGE_NOTES_KEY = "echoframe_custom_notes_v1";
+  const STORAGE_THEME_KEY = "echoframe_theme_v1";
+
+  // Application State
+  const state = {
+    title: "",
+    isDemo: true,
+    duration: 60.8,
+    currentTime: 0,
+    isPlaying: false,
+    playbackRate: 1,
+    cues: [],
+    vocabList: [],
+    vocabKeySet: new Set(),
+    activeCueIndex: 0,
+    activeWordIndex: -1,
+    selectedWordKey: null,
+    subMode: "both", // both | en | zh | none
+    loopCue: false,
+    autoPause: false,
+    autoScroll: true,
+    blindList: false,
+    maskEnabled: false,
+    maskStyle: "solid", // solid | blur | tint
+    maskPeeking: false,
+    demoVoiceEnabled: true,
+    demoHardSub: false,
+    vocabTab: "context", // context | all | saved
+    vocabQuery: "",
+    savedWords: loadJsonSet(STORAGE_SAVED_KEY),
+    customNotes: loadJsonObj(STORAGE_NOTES_KEY),
+    objectUrl: null,
+    rafId: null,
+    lastFrameTs: 0,
+    lastSpokenCueId: -1,
+    toastTimer: null
+  };
+
+  // DOM References
+  const el = {
+    sourcePill: document.getElementById("sourcePill"),
+    videoStage: document.getElementById("videoStage"),
+    videoPlayer: document.getElementById("videoPlayer"),
+    demoCanvas: document.getElementById("demoCanvas"),
+    subtitleOverlay: document.getElementById("subtitleOverlay"),
+    overlayEn: document.getElementById("overlayEn"),
+    overlayZh: document.getElementById("overlayZh"),
+    maskBar: document.getElementById("maskBar"),
+    maskPeekBtn: document.getElementById("maskPeekBtn"),
+    maskCloseBtn: document.getElementById("maskCloseBtn"),
+    maskResizeHandle: document.getElementById("maskResizeHandle"),
+    jumpToast: document.getElementById("jumpToast"),
+    timelineWrap: document.getElementById("timelineWrap"),
+    timelineProgress: document.getElementById("timelineProgress"),
+    timelineLoopBand: document.getElementById("timelineLoopBand"),
+    timelineMarkers: document.getElementById("timelineMarkers"),
+    timelineThumb: document.getElementById("timelineThumb"),
+    prevCueBtn: document.getElementById("prevCueBtn"),
+    playPauseBtn: document.getElementById("playPauseBtn"),
+    replayCueBtn: document.getElementById("replayCueBtn"),
+    nextCueBtn: document.getElementById("nextCueBtn"),
+    timecode: document.getElementById("timecode"),
+    loopCueBtn: document.getElementById("loopCueBtn"),
+    autoPauseBtn: document.getElementById("autoPauseBtn"),
+    demoVoiceBtn: document.getElementById("demoVoiceBtn"),
+    speedSelect: document.getElementById("speedSelect"),
+    subModeGroup: document.getElementById("subModeGroup"),
+    maskToggleBtn: document.getElementById("maskToggleBtn"),
+    blindListBtn: document.getElementById("blindListBtn"),
+    demoHardSubBtn: document.getElementById("demoHardSubBtn"),
+    autoScrollBtn: document.getElementById("autoScrollBtn"),
+    cueCountBadge: document.getElementById("cueCountBadge"),
+    transcriptList: document.getElementById("transcriptList"),
+    vocabCountBadge: document.getElementById("vocabCountBadge"),
+    vocabTabs: document.getElementById("vocabTabs"),
+    vocabSearchInput: document.getElementById("vocabSearchInput"),
+    vocabScroll: document.getElementById("vocabScroll"),
+    exportVocabBtn: document.getElementById("exportVocabBtn"),
+    openUploadBtn: document.getElementById("openUploadBtn"),
+    uploadModal: document.getElementById("uploadModal"),
+    closeUploadBtn: document.getElementById("closeUploadBtn"),
+    cancelUploadBtn: document.getElementById("cancelUploadBtn"),
+    applyUploadBtn: document.getElementById("applyUploadBtn"),
+    resetDemoBtn: document.getElementById("resetDemoBtn"),
+    videoFileInput: document.getElementById("videoFileInput"),
+    subFileInput: document.getElementById("subFileInput"),
+    zhSubFileInput: document.getElementById("zhSubFileInput"),
+    themeToggleBtn: document.getElementById("themeToggleBtn"),
+    openHelpBtn: document.getElementById("openHelpBtn"),
+    helpModal: document.getElementById("helpModal"),
+    closeHelpBtn: document.getElementById("closeHelpBtn")
+  };
+
+  function loadJsonSet(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? new Set(JSON.parse(raw)) : new Set();
+    } catch {
+      return new Set();
+    }
+  }
+
+  function loadJsonObj(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function persistUserData() {
+    try {
+      localStorage.setItem(STORAGE_SAVED_KEY, JSON.stringify(Array.from(state.savedWords)));
+      localStorage.setItem(STORAGE_NOTES_KEY, JSON.stringify(state.customNotes));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function showToast(msg) {
+    el.jumpToast.textContent = msg;
+    el.jumpToast.classList.add("visible");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      el.jumpToast.classList.remove("visible");
+    }, 1800);
+  }
+
+  function cancelSpeech() {
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }
+
+  function speakText(text, rate = 1) {
+    if (!("speechSynthesis" in window) || !text) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = "en-US";
+    utter.rate = Math.max(0.5, Math.min(2, rate));
+    window.speechSynthesis.speak(utter);
+  }
+
+  function speakDemoFromWord(cue, wordIndex = 0) {
+    if (!state.isDemo || !state.demoVoiceEnabled || !cue) return;
+    const sliceText = (cue.words || [])
+      .slice(wordIndex)
+      .map((w) => w.text)
+      .join(" ");
+    if (sliceText) {
+      speakText(sliceText, state.playbackRate);
+    }
+  }
+
+  // Load project data (Real Video, Bilibili Instance, or Synthetic Demo)
+  function loadProject({ title, isDemo, duration, cues, videoObjectUrl = null, hasBurnedInSubs = false }) {
+    pausePlayback();
+    if (state.objectUrl && state.objectUrl !== videoObjectUrl && state.objectUrl.startsWith("blob:")) {
+      URL.revokeObjectURL(state.objectUrl);
+    }
+
+    state.title = title;
+    state.isDemo = isDemo;
+    state.cues = cues;
+    state.duration = duration || (cues.length ? cues[cues.length - 1].end : 60);
+    state.currentTime = 0;
+    state.activeCueIndex = cues.length ? 0 : -1;
+    state.activeWordIndex = -1;
+    state.selectedWordKey = null;
+    state.lastSpokenCueId = -1;
+    state.objectUrl = videoObjectUrl;
+
+    el.sourcePill.textContent = title;
+    el.demoVoiceBtn.style.display = isDemo ? "" : "none";
+    el.demoHardSubBtn.style.display = isDemo ? "" : "none";
+
+    if (isDemo || !videoObjectUrl) {
+      el.videoPlayer.classList.add("hidden");
+      el.videoPlayer.removeAttribute("src");
+      el.demoCanvas.classList.remove("hidden");
+      setSubtitleMode("both");
+    } else {
+      el.demoCanvas.classList.add("hidden");
+      el.videoPlayer.classList.remove("hidden");
+      el.videoPlayer.src = videoObjectUrl;
+      el.videoPlayer.playbackRate = state.playbackRate;
+      el.videoPlayer.load();
+      // Avoid double-overlapping subtitles when the source video already has burned-in subtitles
+      setSubtitleMode(hasBurnedInSubs ? "none" : "both");
+    }
+
+    rebuildVocabulary();
+    renderTimelineMarkers();
+    renderTranscript();
+    syncUiToTime(0, true);
+    drawDemoCanvas();
+  }
+
+  function rebuildVocabulary() {
+    state.vocabList = Core.extractVocabulary(state.cues, state.customNotes, state.savedWords);
+    state.vocabKeySet = new Set();
+    state.vocabList.forEach((v) => {
+      state.vocabKeySet.add(v.key);
+      v.occurrences.forEach((o) => state.vocabKeySet.add(Core.normalizeWord(o.surface)));
+    });
+    renderVocabSidebar();
+  }
+
+  function runVideoSyncLoop() {
+    if (state.rafId) cancelAnimationFrame(state.rafId);
+    const tick = () => {
+      if (!state.isPlaying || state.isDemo) return;
+      handleVideoTimeUpdate();
+      state.rafId = requestAnimationFrame(tick);
+    };
+    state.rafId = requestAnimationFrame(tick);
+  }
+
+  // Playback Controls
+  function startPlayback(fromWordIndex = null) {
+    if (state.currentTime >= state.duration - 0.05) {
+      state.currentTime = 0;
+      if (!state.isDemo && state.objectUrl) el.videoPlayer.currentTime = 0;
+    }
+
+    state.isPlaying = true;
+    el.playPauseBtn.textContent = "⏸ 暂停";
+
+    if (!state.isDemo && state.objectUrl) {
+      el.videoPlayer.playbackRate = state.playbackRate;
+      const playPromise = el.videoPlayer.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        playPromise
+          .then(() => {
+            if (state.isPlaying) runVideoSyncLoop();
+          })
+          .catch(() => {
+            state.isPlaying = false;
+            el.playPauseBtn.textContent = "▶ 播放";
+          });
+      } else {
+        runVideoSyncLoop();
+      }
+    } else {
+      state.lastFrameTs = performance.now();
+      const cue = state.cues[state.activeCueIndex];
+      if (cue) {
+        state.lastSpokenCueId = cue.id;
+        speakDemoFromWord(cue, fromWordIndex ?? Math.max(0, state.activeWordIndex));
+      }
+      runDemoLoop();
+    }
+  }
+
+  function pausePlayback() {
+    state.isPlaying = false;
+    el.playPauseBtn.textContent = "▶ 播放";
+    cancelSpeech();
+
+    if (!state.isDemo && state.objectUrl) {
+      el.videoPlayer.pause();
+    }
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+    drawDemoCanvas();
+  }
+
+  function togglePlayback() {
+    if (state.isPlaying) pausePlayback();
+    else startPlayback();
+  }
+
+  function seekTo(timeSec, { autoplay = true, wordIndex = null, toast = "" } = {}) {
+    const clamped = Math.max(0, Math.min(state.duration, timeSec));
+    state.currentTime = clamped;
+
+    if (!state.isDemo && state.objectUrl) {
+      el.videoPlayer.currentTime = clamped;
+    }
+
+    syncUiToTime(clamped, true);
+
+    if (toast) showToast(toast);
+
+    if (autoplay) {
+      state.lastSpokenCueId = -1;
+      startPlayback(wordIndex);
+    } else {
+      cancelSpeech();
+      drawDemoCanvas();
+    }
+  }
+
+  function seekToCue(cueIndex, autoplay = true) {
+    if (cueIndex < 0 || cueIndex >= state.cues.length) return;
+    const cue = state.cues[cueIndex];
+    seekTo(cue.start, {
+      autoplay,
+      wordIndex: 0,
+      toast: `跳转至第 ${cueIndex + 1} 句 · ${Core.formatTime(cue.start, true)}`
+    });
+  }
+
+  function seekToWord(cueIndex, wordIndex) {
+    const cue = state.cues[cueIndex];
+    if (!cue || !cue.words || !cue.words[wordIndex]) return;
+    const wordObj = cue.words[wordIndex];
+
+    // Pre-roll 120ms (clamped to cue start) so consonant attack isn't clipped
+    const seekTime = Math.max(cue.start, wordObj.start - 0.12);
+    const dictHit = Core.lookupLexicon(wordObj.clean, state.customNotes);
+    const lookupKey = dictHit ? dictHit.lemma : wordObj.clean;
+    state.selectedWordKey = lookupKey;
+
+    // Ensure clicked word is inspectable in sidebar if not already in vocabList
+    if (wordObj.clean && !state.vocabList.some((v) => v.key === lookupKey)) {
+      state.vocabList.unshift({
+        key: lookupKey,
+        word: lookupKey,
+        surface: wordObj.text.replace(/^[^a-zA-Z]+|[^a-zA-Z'-]+$/g, ""),
+        ipa: dictHit ? dictHit.ipa : "",
+        pos: dictHit ? dictHit.pos : "word",
+        meaning: dictHit ? dictHit.meaning : "",
+        inDict: Boolean(dictHit && dictHit.meaning),
+        occurrences: [{
+          cueId: cueIndex,
+          wordIndex,
+          surface: wordObj.text,
+          time: wordObj.start,
+          enSentence: cue.en,
+          zhSentence: cue.zh
+        }],
+        cueIds: [cueIndex],
+        firstTime: wordObj.start
+      });
+    }
+
+    seekTo(seekTime, {
+      autoplay: true,
+      wordIndex,
+      toast: `定位单词 "${wordObj.text.replace(/[.,!?;:]+$/, "")}" · ${Core.formatTime(wordObj.start, true)}`
+    });
+
+    renderVocabSidebar(lookupKey);
+  }
+
+  // Demo Animation Loop
+  function runDemoLoop() {
+    if (state.rafId) cancelAnimationFrame(state.rafId);
+
+    const tick = (now) => {
+      if (!state.isPlaying || !state.isDemo) return;
+      const dt = Math.min(0.1, (now - state.lastFrameTs) / 1000) * state.playbackRate;
+      state.lastFrameTs = now;
+      const prevCueIdx = state.activeCueIndex;
+      const nextTime = state.currentTime + dt;
+
+      const activeCue = state.cues[prevCueIdx];
+      if (activeCue && nextTime >= activeCue.end) {
+        if (state.loopCue) {
+          state.currentTime = activeCue.start;
+          state.lastSpokenCueId = activeCue.id;
+          speakDemoFromWord(activeCue, 0);
+          syncUiToTime(state.currentTime, false);
+          drawDemoCanvas();
+          state.rafId = requestAnimationFrame(tick);
+          return;
+        }
+        if (state.autoPause) {
+          state.currentTime = activeCue.end;
+          syncUiToTime(state.currentTime, false);
+          pausePlayback();
+          showToast("句末已自动暂停 · 按 Space 继续");
+          return;
+        }
+      }
+
+      if (nextTime >= state.duration) {
+        state.currentTime = state.duration;
+        syncUiToTime(state.currentTime, false);
+        pausePlayback();
+        return;
+      }
+
+      state.currentTime = nextTime;
+      syncUiToTime(state.currentTime, false);
+
+      // Speak new demo cue automatically on sentence boundary
+      const currentCue = state.cues[state.activeCueIndex];
+      if (currentCue && currentCue.id !== state.lastSpokenCueId) {
+        state.lastSpokenCueId = currentCue.id;
+        speakDemoFromWord(currentCue, 0);
+      }
+
+      drawDemoCanvas();
+      state.rafId = requestAnimationFrame(tick);
+    };
+
+    state.rafId = requestAnimationFrame(tick);
+  }
+
+  // Real <video> Time Update Handler
+  function handleVideoTimeUpdate() {
+    if (state.isDemo) return;
+    const t = el.videoPlayer.currentTime;
+    const prevCue = state.cues[state.activeCueIndex];
+
+    if (prevCue && state.isPlaying && t >= prevCue.end - 0.04) {
+      if (state.loopCue) {
+        el.videoPlayer.currentTime = prevCue.start;
+        state.currentTime = prevCue.start;
+        syncUiToTime(state.currentTime, false);
+        return;
+      }
+      if (state.autoPause) {
+        pausePlayback();
+        showToast("句末已自动暂停 · 按 Space 继续");
+        return;
+      }
+    }
+
+    state.currentTime = t;
+    syncUiToTime(t, false);
+  }
+
+  // Sync Active Cue, Active Word, Overlay, Timeline & Contextual Vocab
+  function syncUiToTime(timeSec, forceScroll = false) {
+    // Update timecode & progress bar
+    const pct = state.duration > 0 ? (timeSec / state.duration) * 100 : 0;
+    el.timelineProgress.style.width = `${pct}%`;
+    el.timelineThumb.style.left = `${pct}%`;
+    el.timecode.textContent = `${Core.formatTime(timeSec, true)} / ${Core.formatTime(state.duration, true)}`;
+
+    // Find active cue
+    let foundCueIdx = -1;
+    for (let i = 0; i < state.cues.length; i++) {
+      if (timeSec >= state.cues[i].start && timeSec < state.cues[i].end) {
+        foundCueIdx = i;
+        break;
+      }
+    }
+    if (foundCueIdx === -1 && state.cues.length) {
+      // Keep last passed cue or first cue
+      for (let i = state.cues.length - 1; i >= 0; i--) {
+        if (timeSec >= state.cues[i].start) {
+          foundCueIdx = i;
+          break;
+        }
+      }
+      if (foundCueIdx === -1) foundCueIdx = 0;
+    }
+
+    const cueChanged = foundCueIdx !== state.activeCueIndex;
+    state.activeCueIndex = foundCueIdx;
+
+    // Update loop band on timeline
+    const activeCue = state.cues[foundCueIdx];
+    if (activeCue && state.loopCue && state.duration > 0) {
+      el.timelineLoopBand.classList.add("active");
+      el.timelineLoopBand.style.left = `${(activeCue.start / state.duration) * 100}%`;
+      el.timelineLoopBand.style.width = `${((activeCue.end - activeCue.start) / state.duration) * 100}%`;
+    } else {
+      el.timelineLoopBand.classList.remove("active");
+    }
+
+    // Find active word inside active cue
+    let foundWordIdx = -1;
+    if (activeCue && activeCue.words) {
+      for (let i = 0; i < activeCue.words.length; i++) {
+        if (timeSec >= activeCue.words[i].start && timeSec <= activeCue.words[i].end) {
+          foundWordIdx = i;
+          break;
+        }
+      }
+    }
+    const wordChanged = foundWordIdx !== state.activeWordIndex;
+    state.activeWordIndex = foundWordIdx;
+
+    if (cueChanged || forceScroll) {
+      renderOverlaySubtitle();
+      highlightActiveTranscriptRow(forceScroll || state.autoScroll);
+      if (state.vocabTab === "context") {
+        renderVocabSidebar();
+      }
+    } else if (wordChanged) {
+      updateActiveWordHighlights();
+    }
+  }
+
+  function renderTimelineMarkers() {
+    el.timelineMarkers.innerHTML = "";
+    if (!state.duration) return;
+    state.cues.forEach((cue) => {
+      const tick = document.createElement("div");
+      tick.className = "timeline-tick";
+      tick.style.left = `${(cue.start / state.duration) * 100}%`;
+      el.timelineMarkers.appendChild(tick);
+    });
+  }
+
+  function renderOverlaySubtitle() {
+    const cue = state.cues[state.activeCueIndex];
+    if (!cue || state.subMode === "none") {
+      el.subtitleOverlay.classList.add("hidden");
+      return;
+    }
+    el.subtitleOverlay.classList.remove("hidden");
+
+    const showEn = (state.subMode === "both" || state.subMode === "en") && cue.en;
+    const showZh = (state.subMode === "both" || state.subMode === "zh") && cue.zh;
+
+    el.overlayEn.style.display = showEn ? "" : "none";
+    el.overlayZh.style.display = showZh ? "" : "none";
+
+    if (showEn) {
+      el.overlayEn.innerHTML = "";
+      (cue.words || []).forEach((w, idx) => {
+        const span = document.createElement("span");
+        span.className = "overlay-word";
+        if (state.vocabKeySet.has(w.clean)) span.classList.add("is-vocab");
+        if (idx === state.activeWordIndex) span.classList.add("is-active");
+        span.dataset.wordIdx = String(idx);
+        span.textContent = w.text;
+        span.addEventListener("click", (e) => {
+          e.stopPropagation();
+          seekToWord(state.activeCueIndex, idx);
+        });
+        el.overlayEn.appendChild(span);
+      });
+    }
+
+    if (showZh) {
+      el.overlayZh.textContent = cue.zh;
+    }
+  }
+
+  function renderTranscript() {
+    el.cueCountBadge.textContent = `${state.cues.length} 句`;
+    el.transcriptList.innerHTML = "";
+
+    if (!state.cues.length) {
+      el.transcriptList.innerHTML = `<div class="vocab-empty">当前未加载字幕。点击右上角“导入视频 / 字幕”上传 .srt 或 .vtt 文件。</div>`;
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    state.cues.forEach((cue, cueIdx) => {
+      const row = document.createElement("div");
+      row.className = "cue-row";
+      row.dataset.cueIdx = String(cueIdx);
+
+      const meta = document.createElement("div");
+      meta.className = "cue-meta";
+
+      const timeBtn = document.createElement("button");
+      timeBtn.type = "button";
+      timeBtn.className = "cue-time-btn";
+      timeBtn.textContent = Core.formatTime(cue.start);
+      timeBtn.title = "点击跳转并重播整句";
+      timeBtn.addEventListener("click", () => seekToCue(cueIdx, true));
+      meta.appendChild(timeBtn);
+
+      if (cue.speaker) {
+        const spk = document.createElement("span");
+        spk.className = "cue-speaker";
+        spk.textContent = cue.speaker;
+        meta.appendChild(spk);
+      }
+
+      const body = document.createElement("div");
+      body.className = "cue-body";
+
+      if (cue.en) {
+        const enDiv = document.createElement("div");
+        enDiv.className = "cue-en";
+        (cue.words || []).forEach((w, wIdx) => {
+          const span = document.createElement("span");
+          span.className = "word-token";
+          if (state.vocabKeySet.has(w.clean)) span.classList.add("is-vocab");
+          span.dataset.cueIdx = String(cueIdx);
+          span.dataset.wordIdx = String(wIdx);
+          span.textContent = w.text;
+          span.title = `点击定位 "${w.text}" (${Core.formatTime(w.start, true)})`;
+          span.addEventListener("click", (e) => {
+            e.stopPropagation();
+            seekToWord(cueIdx, wIdx);
+          });
+          enDiv.appendChild(span);
+        });
+        body.appendChild(enDiv);
+      }
+
+      if (cue.zh) {
+        const zhDiv = document.createElement("div");
+        zhDiv.className = "cue-zh";
+        zhDiv.textContent = cue.zh;
+        zhDiv.title = "点击整句回放";
+        zhDiv.addEventListener("click", () => {
+          if (state.blindList) row.classList.toggle("revealed");
+          seekToCue(cueIdx, true);
+        });
+        body.appendChild(zhDiv);
+      }
+
+      row.appendChild(meta);
+      row.appendChild(body);
+      frag.appendChild(row);
+    });
+
+    el.transcriptList.appendChild(frag);
+  }
+
+  function scrollWithinContainer(container, target) {
+    if (!container || !target) return;
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const targetTop = tRect.top - cRect.top + container.scrollTop;
+    const targetBottom = targetTop + tRect.height;
+    const viewTop = container.scrollTop;
+    const viewBottom = viewTop + container.clientHeight;
+    if (targetTop < viewTop || targetBottom > viewBottom) {
+      const idealTop = targetTop - (container.clientHeight - tRect.height) / 2;
+      container.scrollTo({ top: Math.max(0, idealTop), behavior: "smooth" });
+    }
+  }
+
+  function highlightActiveTranscriptRow(shouldScroll) {
+    const rows = el.transcriptList.querySelectorAll(".cue-row");
+    rows.forEach((r) => {
+      const idx = Number(r.dataset.cueIdx);
+      r.classList.toggle("active", idx === state.activeCueIndex);
+    });
+
+    if (shouldScroll && state.activeCueIndex >= 0) {
+      const activeRow = el.transcriptList.querySelector(`.cue-row[data-cue-idx="${state.activeCueIndex}"]`);
+      if (activeRow) {
+        scrollWithinContainer(el.transcriptList, activeRow);
+      }
+    }
+    updateActiveWordHighlights();
+  }
+
+  function updateActiveWordHighlights() {
+    el.overlayEn.querySelectorAll(".overlay-word").forEach((node) => {
+      node.classList.toggle("is-active", Number(node.dataset.wordIdx) === state.activeWordIndex);
+    });
+
+    el.transcriptList.querySelectorAll(".word-token.is-spoken").forEach((n) => {
+      n.classList.remove("is-spoken");
+    });
+
+    if (state.activeCueIndex >= 0 && state.activeWordIndex >= 0) {
+      const activeToken = el.transcriptList.querySelector(
+        `.word-token[data-cue-idx="${state.activeCueIndex}"][data-word-idx="${state.activeWordIndex}"]`
+      );
+      if (activeToken) activeToken.classList.add("is-spoken");
+    }
+  }
+
+  // Contextual Vocabulary Sidebar Rendering
+  function renderVocabSidebar(focusKey = null) {
+    const q = state.vocabQuery.trim().toLowerCase();
+    let list = state.vocabList.slice();
+
+    if (state.vocabTab === "saved") {
+      list = list.filter((item) => state.savedWords.has(item.key));
+    }
+
+    if (q) {
+      list = list.filter(
+        (item) =>
+          item.word.toLowerCase().includes(q) ||
+          (item.meaning && item.meaning.toLowerCase().includes(q)) ||
+          item.occurrences.some((o) => o.surface.toLowerCase().includes(q))
+      );
+    }
+
+    el.vocabCountBadge.textContent = String(list.length);
+    el.vocabScroll.innerHTML = "";
+
+    if (!list.length) {
+      const emptyMsg =
+        state.vocabTab === "saved"
+          ? "生词本还是空的。点击任意词卡上的“☆ 收藏”即可加入。"
+          : "未找到匹配的生词，也可以点击左侧台本中的任意单词立即查词定位。";
+      el.vocabScroll.innerHTML = `<div class="vocab-empty">${emptyMsg}</div>`;
+      return;
+    }
+
+    const activeCueIdx = state.activeCueIndex;
+
+    if (state.vocabTab === "context") {
+      const currentCueItems = list.filter((item) => item.cueIds.includes(activeCueIdx));
+      const nearbyItems = list.filter((item) => !item.cueIds.includes(activeCueIdx));
+
+      if (currentCueItems.length) {
+        const label = document.createElement("div");
+        label.className = "vocab-section-label";
+        label.innerHTML = `<span>当前句语境 · 第 ${activeCueIdx + 1} 句</span><span>${currentCueItems.length} 词</span>`;
+        el.vocabScroll.appendChild(label);
+        currentCueItems.forEach((item) => {
+          el.vocabScroll.appendChild(createVocabCard(item, true, focusKey === item.key));
+        });
+      }
+
+      if (nearbyItems.length) {
+        const label = document.createElement("div");
+        label.className = "vocab-section-label";
+        label.innerHTML = `<span>上下文词汇时间轴</span><span>${nearbyItems.length} 词</span>`;
+        el.vocabScroll.appendChild(label);
+        nearbyItems.forEach((item) => {
+          el.vocabScroll.appendChild(createVocabCard(item, false, focusKey === item.key));
+        });
+      }
+    } else {
+      list.forEach((item) => {
+        const isCurrent = item.cueIds.includes(activeCueIdx);
+        el.vocabScroll.appendChild(createVocabCard(item, isCurrent, focusKey === item.key));
+      });
+    }
+
+    if (focusKey) {
+      const focused = el.vocabScroll.querySelector(`[data-vocab-key="${CSS.escape(focusKey)}"]`);
+      if (focused) scrollWithinContainer(el.vocabScroll, focused);
+    }
+  }
+
+  function escapeHtml(str) {
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function createVocabCard(item, isCurrentContext, isFocused) {
+    const card = document.createElement("article");
+    card.className = "vocab-card";
+    card.dataset.vocabKey = item.key;
+    if (isCurrentContext) card.classList.add("is-current-context");
+    if (isFocused) card.classList.add("is-focused");
+
+    const bestOcc =
+      item.occurrences.find((o) => o.cueId === state.activeCueIndex) || item.occurrences[0];
+    const isStarred = state.savedWords.has(item.key);
+    const customNote = state.customNotes[item.key]?.meaning;
+    const displayMeaning = customNote || item.meaning;
+
+    // Top line
+    const top = document.createElement("div");
+    top.className = "vocab-card-top";
+    top.innerHTML = `
+      <div>
+        <div class="vocab-word-line">
+          <span class="vocab-word">${escapeHtml(item.word)}</span>
+          ${item.pos ? `<span class="vocab-pos">${escapeHtml(item.pos)}</span>` : ""}
+        </div>
+        ${item.ipa ? `<div class="vocab-ipa">${escapeHtml(item.ipa)}</div>` : ""}
+      </div>
+      <button class="chip-btn" type="button" data-action="jump" title="跳转至该词出现的画面">
+        ▶ ${Core.formatTime(bestOcc.time)}
+      </button>
+    `;
+
+    // Meaning / editable custom note
+    const meaningEl = document.createElement("div");
+    meaningEl.className = `vocab-meaning${displayMeaning ? "" : " empty"}`;
+    meaningEl.textContent = displayMeaning || "本地词库暂未收录，点击此处添加自定义释义…";
+    meaningEl.title = "点击编辑或补充中文释义";
+    meaningEl.style.cursor = "text";
+    meaningEl.addEventListener("click", () => {
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "vocab-note-input";
+      input.value = displayMeaning || "";
+      input.placeholder = "输入中文释义或助记笔记，按回车保存";
+      meaningEl.replaceWith(input);
+      input.focus();
+
+      const commit = () => {
+        const val = input.value.trim();
+        if (val) {
+          state.customNotes[item.key] = { ...(state.customNotes[item.key] || {}), meaning: val };
+          item.meaning = val;
+        } else {
+          delete state.customNotes[item.key];
+        }
+        persistUserData();
+        renderVocabSidebar();
+      };
+
+      input.addEventListener("blur", commit);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") input.blur();
+        if (e.key === "Escape") renderVocabSidebar();
+      });
+    });
+
+    // Context snippet with word highlighted
+    const snippet = document.createElement("div");
+    snippet.className = "vocab-snippet";
+    const safeSentence = escapeHtml(bestOcc.enSentence || "");
+    const safeSurface = bestOcc.surface.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(`\\b(${safeSurface})\\b`, "i");
+    snippet.innerHTML = safeSentence.replace(regex, "<mark>$1</mark>");
+
+    // Footer actions
+    const actions = document.createElement("div");
+    actions.className = "vocab-card-actions";
+    actions.innerHTML = `
+      <div class="controls-group" style="gap:5px;">
+        <button class="chip-btn" type="button" data-action="speak" title="朗读该词发音">🔊 发音</button>
+        <span style="font-size:11px;color:var(--text-muted);">出现 ${item.occurrences.length} 次</span>
+      </div>
+      <button class="chip-btn ${isStarred ? "starred" : ""}" type="button" data-action="star">
+        ${isStarred ? "★ 已收藏" : "☆ 收藏"}
+      </button>
+    `;
+
+    top.querySelector('[data-action="jump"]').addEventListener("click", () => {
+      seekToWord(bestOcc.cueId, bestOcc.wordIndex);
+    });
+
+    actions.querySelector('[data-action="speak"]').addEventListener("click", () => {
+      speakText(item.word, 0.92);
+    });
+
+    actions.querySelector('[data-action="star"]').addEventListener("click", () => {
+      if (state.savedWords.has(item.key)) state.savedWords.delete(item.key);
+      else state.savedWords.add(item.key);
+      persistUserData();
+      renderVocabSidebar();
+    });
+
+    card.appendChild(top);
+    card.appendChild(meaningEl);
+    card.appendChild(snippet);
+    card.appendChild(actions);
+    return card;
+  }
+
+  // Interactive Studio Interview Canvas Renderer (Built-in Demo Mode)
+  function drawDemoCanvas() {
+    if (!state.isDemo) return;
+    const canvas = el.demoCanvas;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    const cue = state.cues[state.activeCueIndex] || { speaker: "Maya", role: "Host", en: "", zh: "" };
+    const isMaya = cue.speaker === "Maya";
+
+    // Studio dark background with warm spotlight gradient
+    const bgGrad = ctx.createLinearGradient(0, 0, w, h);
+    bgGrad.addColorStop(0, "#14171d");
+    bgGrad.addColorStop(0.55, "#1b2029");
+    bgGrad.addColorStop(1, "#12151a");
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // Subtle studio spotlight behind active speaker
+    const spotX = isMaya ? w * 0.29 : w * 0.71;
+    const spot = ctx.createRadialGradient(spotX, h * 0.42, 20, spotX, h * 0.42, 290);
+    spot.addColorStop(0, isMaya ? "rgba(74, 144, 226, 0.22)" : "rgba(235, 168, 52, 0.22)");
+    spot.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = spot;
+    ctx.fillRect(0, 0, w, h);
+
+    // Top studio header bar inside video
+    ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
+    ctx.fillRect(28, 24, 210, 30);
+    ctx.fillStyle = state.isPlaying ? "#ef5350" : "#788296";
+    ctx.beginPath();
+    ctx.arc(44, 39, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "rgba(244, 242, 236, 0.88)";
+    ctx.font = "600 12px Inter, sans-serif";
+    ctx.fillText(state.isPlaying ? "ON AIR · STUDIO INTERVIEW" : "PAUSED · STUDIO INTERVIEW", 57, 43);
+
+    // Timecode top-right
+    ctx.fillStyle = "rgba(244, 242, 236, 0.65)";
+    ctx.font = "500 13px monospace";
+    ctx.textAlign = "right";
+    ctx.fillText(`REC ${Core.formatTime(state.currentTime, true)}`, w - 32, 43);
+    ctx.textAlign = "left";
+
+    // Draw two speaker silhouettes / portraits in studio cards
+    drawSpeakerCard(ctx, w * 0.29, h * 0.42, "Maya", "Host · Podcast", isMaya, "#5ca4f6");
+    drawSpeakerCard(ctx, w * 0.71, h * 0.42, "Daniel", "Guest · Linguist", !isMaya, "#f0b44c");
+
+    // Live audio waveform bars between speakers
+    const barCount = 19;
+    const centerX = w * 0.5;
+    const centerY = h * 0.42;
+    for (let i = 0; i < barCount; i++) {
+      const offset = (i - (barCount - 1) / 2) * 8;
+      const phase = state.currentTime * 11 + i * 0.65;
+      const amp = state.isPlaying
+        ? 8 + Math.abs(Math.sin(phase) * Math.cos(phase * 0.45)) * 34
+        : 6 + Math.abs(Math.sin(i * 0.7)) * 6;
+      ctx.fillStyle = isMaya ? "rgba(92, 164, 246, 0.85)" : "rgba(240, 180, 76, 0.85)";
+      ctx.beginPath();
+      ctx.roundRect(centerX + offset - 2, centerY - amp / 2, 4, amp, 2);
+      ctx.fill();
+    }
+
+    // Optional simulated hardcoded burned-in subtitles (for testing Mask Bar!)
+    if (state.demoHardSub && cue.en) {
+      ctx.fillStyle = "rgba(0, 0, 0, 0.62)";
+      ctx.fillRect(60, h - 102, w - 120, 76);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "600 19px Inter, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(cue.en.slice(0, 78) + (cue.en.length > 78 ? "…" : ""), w / 2, h - 68);
+      ctx.fillStyle = "#ffd97d";
+      ctx.font = "500 16px PingFang SC, Microsoft YaHei, sans-serif";
+      ctx.fillText(cue.zh || "", w / 2, h - 38);
+      ctx.textAlign = "left";
+    }
+  }
+
+  function drawSpeakerCard(ctx, cx, cy, name, subtitle, isActive, color) {
+    ctx.save();
+    // Outer ring
+    ctx.beginPath();
+    ctx.arc(cx, cy - 16, 56, 0, Math.PI * 2);
+    ctx.fillStyle = isActive ? "rgba(255, 255, 255, 0.08)" : "rgba(255, 255, 255, 0.03)";
+    ctx.fill();
+    ctx.lineWidth = isActive ? 2.5 : 1;
+    ctx.strokeStyle = isActive ? color : "rgba(255, 255, 255, 0.14)";
+    ctx.stroke();
+
+    // Stylized minimalist head & shoulders
+    ctx.fillStyle = isActive ? "rgba(246, 244, 238, 0.9)" : "rgba(246, 244, 238, 0.42)";
+    ctx.beginPath();
+    ctx.arc(cx, cy - 28, 17, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(cx, cy + 16, 29, Math.PI, Math.PI * 2);
+    ctx.fill();
+
+    // Name & role
+    ctx.textAlign = "center";
+    ctx.fillStyle = isActive ? "#ffffff" : "rgba(255, 255, 255, 0.5)";
+    ctx.font = "600 16px Inter, sans-serif";
+    ctx.fillText(name, cx, cy + 68);
+    ctx.fillStyle = isActive ? color : "rgba(255, 255, 255, 0.34)";
+    ctx.font = "500 12px Inter, sans-serif";
+    ctx.fillText(isActive ? `${subtitle} · Speaking` : subtitle, cx, cy + 88);
+    ctx.restore();
+  }
+
+  // Draggable & Resizable Mask Bar Controller
+  function initMaskBarInteractions() {
+    let mode = null; // "drag" | "resize"
+    let startX = 0;
+    let startY = 0;
+    let origLeft = 0;
+    let origTop = 0;
+    let origWidth = 0;
+    let origHeight = 0;
+
+    const onPointerDown = (e, interactionMode) => {
+      if (e.target.closest("button")) return;
+      e.preventDefault();
+      mode = interactionMode;
+      const stageRect = el.videoStage.getBoundingClientRect();
+      const barRect = el.maskBar.getBoundingClientRect();
+      startX = e.clientX;
+      startY = e.clientY;
+      origLeft = barRect.left - stageRect.left;
+      origTop = barRect.top - stageRect.top;
+      origWidth = barRect.width;
+      origHeight = barRect.height;
+
+      // Switch from bottom-anchored to explicit top/left px coordinates
+      el.maskBar.style.bottom = "auto";
+      el.maskBar.style.left = `${origLeft}px`;
+      el.maskBar.style.top = `${origTop}px`;
+      el.maskBar.style.width = `${origWidth}px`;
+      el.maskBar.style.height = `${origHeight}px`;
+
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", onPointerUp);
+    };
+
+    const onPointerMove = (e) => {
+      if (!mode) return;
+      const stageRect = el.videoStage.getBoundingClientRect();
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+
+      if (mode === "drag") {
+        const nextLeft = Math.max(0, Math.min(stageRect.width - origWidth, origLeft + dx));
+        const nextTop = Math.max(0, Math.min(stageRect.height - origHeight, origTop + dy));
+        el.maskBar.style.left = `${nextLeft}px`;
+        el.maskBar.style.top = `${nextTop}px`;
+      } else if (mode === "resize") {
+        const nextW = Math.max(180, Math.min(stageRect.width - origLeft, origWidth + dx));
+        const nextH = Math.max(44, Math.min(stageRect.height - origTop, origHeight + dy));
+        el.maskBar.style.width = `${nextW}px`;
+        el.maskBar.style.height = `${nextH}px`;
+      }
+    };
+
+    const onPointerUp = () => {
+      mode = null;
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+
+    el.maskBar.addEventListener("pointerdown", (e) => {
+      if (e.target === el.maskResizeHandle) return;
+      onPointerDown(e, "drag");
+    });
+
+    el.maskResizeHandle.addEventListener("pointerdown", (e) => {
+      e.stopPropagation();
+      onPointerDown(e, "resize");
+    });
+
+    // Style buttons inside mask bar
+    el.maskBar.querySelectorAll("[data-mask-style]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.maskStyle = btn.dataset.maskStyle;
+        el.maskBar.dataset.style = state.maskStyle;
+        el.maskBar.querySelectorAll("[data-mask-style]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+      });
+    });
+
+    // Hold-to-peek
+    const startPeek = () => el.maskBar.classList.add("peeking");
+    const stopPeek = () => el.maskBar.classList.remove("peeking");
+    el.maskPeekBtn.addEventListener("pointerdown", startPeek);
+    el.maskPeekBtn.addEventListener("pointerup", stopPeek);
+    el.maskPeekBtn.addEventListener("pointerleave", stopPeek);
+
+    el.maskCloseBtn.addEventListener("click", () => toggleMaskBar(false));
+  }
+
+  function toggleMaskBar(force = null) {
+    state.maskEnabled = force !== null ? force : !state.maskEnabled;
+    el.maskBar.classList.toggle("hidden", !state.maskEnabled);
+    el.maskToggleBtn.classList.toggle("active", state.maskEnabled);
+    showToast(state.maskEnabled ? "已开启字幕遮罩条（可拖拽/缩放）" : "已关闭字幕遮罩条");
+  }
+
+  function setSubtitleMode(mode) {
+    state.subMode = mode;
+    el.subModeGroup.querySelectorAll("button").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.subMode === mode);
+    });
+    renderOverlaySubtitle();
+  }
+
+  // Timeline Scrubbing
+  function initTimelineScrubbing() {
+    let dragging = false;
+    const seekFromEvent = (e) => {
+      const rect = el.timelineWrap.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      seekTo(ratio * state.duration, { autoplay: state.isPlaying });
+    };
+
+    el.timelineWrap.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      seekFromEvent(e);
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+
+    const onMove = (e) => {
+      if (dragging) seekFromEvent(e);
+    };
+    const onUp = () => {
+      dragging = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }
+
+  // Export Saved Vocab as CSV
+  function exportVocabCsv() {
+    const targetList = state.savedWords.size
+      ? state.vocabList.filter((v) => state.savedWords.has(v.key))
+      : state.vocabList;
+    if (!targetList.length) {
+      showToast("暂无可导出的生词");
+      return;
+    }
+
+    const header = ["Word", "IPA", "POS", "Meaning", "Timestamp", "Context Sentence"];
+    const rows = targetList.map((v) => {
+      const occ = v.occurrences[0] || { time: 0, enSentence: "" };
+      const meaning = state.customNotes[v.key]?.meaning || v.meaning || "";
+      return [v.word, v.ipa, v.pos, meaning, Core.formatTime(occ.time), occ.enSentence]
+        .map((cell) => `"${String(cell || "").replace(/"/g, '""')}"`)
+        .join(",");
+    });
+
+    const csv = "\uFEFF" + [header.join(","), ...rows].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "echoframe-vocabulary.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`已导出 ${targetList.length} 个生词为 CSV`);
+  }
+
+  // File Upload Handling
+  async function applyLocalUploads() {
+    const videoFile = el.videoFileInput.files[0];
+    const subFile = el.subFileInput.files[0];
+    const zhSubFile = el.zhSubFileInput.files[0];
+
+    if (!videoFile && !subFile) {
+      showToast("请至少选择一个视频文件或字幕文件");
+      return;
+    }
+
+    let cues = state.cues;
+    if (subFile) {
+      const raw = await subFile.text();
+      cues = Core.parseSubtitles(raw);
+      if (zhSubFile) {
+        const rawZh = await zhSubFile.text();
+        const zhCues = Core.parseSubtitles(rawZh);
+        cues = Core.mergeBilingualCues(cues, zhCues);
+      }
+    }
+
+    const videoUrl = videoFile ? URL.createObjectURL(videoFile) : null;
+    const title = videoFile ? videoFile.name : subFile.name;
+
+    loadProject({
+      title,
+      isDemo: !videoUrl,
+      duration: cues.length ? cues[cues.length - 1].end : 60,
+      cues,
+      videoObjectUrl: videoUrl
+    });
+
+    el.uploadModal.classList.add("hidden");
+    showToast(`已加载：${title}（${cues.length} 句字幕）`);
+  }
+
+  // Event Binding
+  function bindEvents() {
+    el.playPauseBtn.addEventListener("click", togglePlayback);
+    el.prevCueBtn.addEventListener("click", () => seekToCue(Math.max(0, state.activeCueIndex - 1), true));
+    el.nextCueBtn.addEventListener("click", () =>
+      seekToCue(Math.min(state.cues.length - 1, state.activeCueIndex + 1), true)
+    );
+    el.replayCueBtn.addEventListener("click", () => seekToCue(Math.max(0, state.activeCueIndex), true));
+
+    el.loopCueBtn.addEventListener("click", () => {
+      state.loopCue = !state.loopCue;
+      el.loopCueBtn.classList.toggle("active", state.loopCue);
+      syncUiToTime(state.currentTime, false);
+      showToast(state.loopCue ? "已开启单句循环" : "已关闭单句循环");
+    });
+
+    el.autoPauseBtn.addEventListener("click", () => {
+      state.autoPause = !state.autoPause;
+      el.autoPauseBtn.classList.toggle("active", state.autoPause);
+      showToast(state.autoPause ? "已开启句末自动暂停" : "已关闭句末自动暂停");
+    });
+
+    el.demoVoiceBtn.addEventListener("click", () => {
+      state.demoVoiceEnabled = !state.demoVoiceEnabled;
+      el.demoVoiceBtn.classList.toggle("active", state.demoVoiceEnabled);
+      if (!state.demoVoiceEnabled) cancelSpeech();
+    });
+
+    el.demoHardSubBtn.addEventListener("click", () => {
+      state.demoHardSub = !state.demoHardSub;
+      el.demoHardSubBtn.classList.toggle("active", state.demoHardSub);
+      drawDemoCanvas();
+      if (state.demoHardSub) {
+        setSubtitleMode("none");
+        toggleMaskBar(true);
+        showToast("已开启模拟硬字幕 + 遮罩条，可拖动遮挡测试");
+      }
+    });
+
+    el.speedSelect.addEventListener("change", () => {
+      state.playbackRate = Number(el.speedSelect.value) || 1;
+      if (!state.isDemo && state.objectUrl) {
+        el.videoPlayer.playbackRate = state.playbackRate;
+      }
+      showToast(`倍速已设为 ${state.playbackRate}x`);
+    });
+
+    el.subModeGroup.querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => setSubtitleMode(btn.dataset.subMode));
+    });
+
+    el.maskToggleBtn.addEventListener("click", () => toggleMaskBar());
+
+    el.blindListBtn.addEventListener("click", () => {
+      state.blindList = !state.blindList;
+      el.blindListBtn.classList.toggle("active", state.blindList);
+      el.transcriptList.classList.toggle("blind-mode", state.blindList);
+    });
+
+    el.autoScrollBtn.addEventListener("click", () => {
+      state.autoScroll = !state.autoScroll;
+      el.autoScrollBtn.classList.toggle("active", state.autoScroll);
+    });
+
+    // Video element native events
+    el.videoPlayer.addEventListener("loadedmetadata", () => {
+      if (Number.isFinite(el.videoPlayer.duration) && el.videoPlayer.duration > 0) {
+        state.duration = el.videoPlayer.duration;
+        renderTimelineMarkers();
+        syncUiToTime(0, false);
+      }
+    });
+    el.videoPlayer.addEventListener("timeupdate", handleVideoTimeUpdate);
+    el.videoPlayer.addEventListener("ended", pausePlayback);
+    el.videoPlayer.addEventListener("click", togglePlayback);
+
+    // Vocab tabs & search
+    el.vocabTabs.querySelectorAll(".vocab-tab").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        state.vocabTab = tab.dataset.vocabTab;
+        el.vocabTabs.querySelectorAll(".vocab-tab").forEach((t) => t.classList.toggle("active", t === tab));
+        renderVocabSidebar();
+      });
+    });
+
+    el.vocabSearchInput.addEventListener("input", () => {
+      state.vocabQuery = el.vocabSearchInput.value;
+      renderVocabSidebar();
+    });
+
+    el.exportVocabBtn.addEventListener("click", exportVocabCsv);
+
+    // Modals
+    el.openUploadBtn.addEventListener("click", () => el.uploadModal.classList.remove("hidden"));
+    el.closeUploadBtn.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
+    el.cancelUploadBtn.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
+    el.applyUploadBtn.addEventListener("click", applyLocalUploads);
+    el.resetDemoBtn.addEventListener("click", () => {
+      bootstrapDefaultProject();
+      el.uploadModal.classList.add("hidden");
+      showToast("已恢复内置示例");
+    });
+
+    // Electron native open dialog with automatic same-folder subtitle pairing
+    const desktopOpenBtn = document.getElementById("desktopOpenVideoBtn");
+    if (window.echoframeDesktop?.isElectron && desktopOpenBtn) {
+      desktopOpenBtn.style.display = "";
+      el.openUploadBtn.classList.remove("btn-primary");
+      desktopOpenBtn.addEventListener("click", async () => {
+        const picked = await window.echoframeDesktop.openVideoWithAutoSub();
+        if (!picked) return;
+        let cues = [];
+        if (picked.primarySub?.text) {
+          cues = Core.parseSubtitles(picked.primarySub.text);
+          if (picked.secondaryZhSub?.text) {
+            cues = Core.mergeBilingualCues(cues, Core.parseSubtitles(picked.secondaryZhSub.text));
+          }
+        }
+        loadProject({
+          title: picked.title,
+          isDemo: false,
+          duration: cues.length ? cues[cues.length - 1].end : 60,
+          cues,
+          videoObjectUrl: picked.videoUrl,
+          hasBurnedInSubs: !cues.length
+        });
+        showToast(
+          cues.length
+            ? `已打开 ${picked.title}，并自动匹配 ${cues.length} 句字幕`
+            : `已打开 ${picked.title}（同目录未找到同名字幕，可手动导入）`
+        );
+      });
+    }
+
+    // Drag & drop local video / subtitle files directly onto the window
+    window.addEventListener("dragover", (e) => {
+      e.preventDefault();
+    });
+    window.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (!files.length) return;
+      const videoFile = files.find((f) => /\.(mp4|webm|mov|m4v|mkv|ogg|mp3|wav|m4a)$/i.test(f.name));
+      const subFiles = files.filter((f) => /\.(srt|vtt|ass|ssa)$/i.test(f.name));
+      if (!videoFile && !subFiles.length) return;
+
+      let cues = state.cues;
+      if (subFiles.length) {
+        cues = Core.parseSubtitles(await subFiles[0].text());
+        if (subFiles.length > 1) {
+          cues = Core.mergeBilingualCues(cues, Core.parseSubtitles(await subFiles[1].text()));
+        }
+      }
+      const nextUrl = videoFile ? URL.createObjectURL(videoFile) : state.objectUrl;
+      const nextTitle = videoFile ? videoFile.name : subFiles[0].name;
+      loadProject({
+        title: nextTitle,
+        isDemo: !nextUrl,
+        duration: cues.length ? cues[cues.length - 1].end : state.duration,
+        cues,
+        videoObjectUrl: nextUrl,
+        hasBurnedInSubs: false
+      });
+      showToast(`已拖入加载：${nextTitle}`);
+    });
+
+    el.openHelpBtn.addEventListener("click", () => el.helpModal.classList.remove("hidden"));
+    el.closeHelpBtn.addEventListener("click", () => el.helpModal.classList.add("hidden"));
+
+    [el.uploadModal, el.helpModal].forEach((modal) => {
+      modal.addEventListener("click", (e) => {
+        if (e.target === modal) modal.classList.add("hidden");
+      });
+    });
+
+    // Theme toggle
+    const savedTheme = localStorage.getItem(STORAGE_THEME_KEY);
+    if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+    el.themeToggleBtn.addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem(STORAGE_THEME_KEY, next);
+    });
+
+    // Keyboard shortcuts
+    window.addEventListener("keydown", (e) => {
+      if (e.target.matches("input, textarea, select")) return;
+      if (e.key === "Alt" && state.maskEnabled) {
+        el.maskBar.classList.add("peeking");
+        return;
+      }
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlayback();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        seekToCue(Math.max(0, state.activeCueIndex - 1), true);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        seekToCue(Math.min(state.cues.length - 1, state.activeCueIndex + 1), true);
+      } else if (e.key.toLowerCase() === "r") {
+        seekToCue(Math.max(0, state.activeCueIndex), true);
+      } else if (e.key.toLowerCase() === "l") {
+        el.loopCueBtn.click();
+      } else if (e.key.toLowerCase() === "m") {
+        toggleMaskBar();
+      } else if (e.key.toLowerCase() === "s") {
+        const order = ["both", "en", "zh", "none"];
+        const next = order[(order.indexOf(state.subMode) + 1) % order.length];
+        setSubtitleMode(next);
+      }
+    });
+
+    window.addEventListener("keyup", (e) => {
+      if (e.key === "Alt") {
+        el.maskBar.classList.remove("peeking");
+      }
+    });
+  }
+
+  // Fallback cleanly to built-in synthetic studio demo if optional local MP4 is absent (e.g. fresh git clone)
+  async function bootstrapDefaultProject() {
+    const sample = Demo.buildBilibiliSampleProject();
+    if (window.location.protocol.startsWith("http")) {
+      try {
+        const resp = await fetch(sample.videoObjectUrl, { method: "HEAD" });
+        if (resp.ok) {
+          loadProject(sample);
+          return;
+        }
+      } catch {
+        // Fall through to synthetic demo
+      }
+    }
+    loadProject(Demo.buildDemoProject());
+  }
+
+  // Bootstrap
+  initTimelineScrubbing();
+  initMaskBarInteractions();
+  bindEvents();
+  bootstrapDefaultProject();
+})();

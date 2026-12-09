@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EchoFrame 回声帧 — 逐句精听与字幕交互学习工坊</title>
+  <meta name="description" content="EchoFrame（回声帧）：零 AI 依赖的本地视频精听与双语字幕交互学习最小可用版本，支持句级/词级点击定位回放、右侧语境生词辅助以及可拖拽字幕遮罩条。" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="4.5" width="19" height="15" rx="3"></rect>
+          <path d="M8 10v4"></path>
+          <path d="M12 8v8"></path>
+          <path d="M16 10.5v3"></path>
+        </svg>
+      </div>
+      <div class="brand-titles">
+        <h1>EchoFrame</h1>
+        <span class="brand-cn">回声帧</span>
+        <span id="sourcePill" class="source-pill">黄仁勋 CNBC 访谈：AI 蒸馏与竞争 (BV12WaZ69EWf)</span>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <button id="desktopOpenVideoBtn" class="btn btn-primary" type="button" style="display:none;">
+        <span>打开本地视频</span>
+      </button>
+      <button id="openUploadBtn" class="btn btn-primary" type="button">
+        <span>导入视频 / 字幕</span>
+      </button>
+      <button id="themeToggleBtn" class="btn btn-icon" type="button" title="切换浅色/深色主题" aria-label="切换主题">◐</button>
+      <button id="openHelpBtn" class="btn btn-icon" type="button" title="快捷键说明" aria-label="快捷键说明">?</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Column: Video Stage + Controls + Interactive Transcript -->
+    <section class="left-column" aria-label="视频学习区">
+      <div id="videoStage" class="video-stage">
+        <video id="videoPlayer" class="hidden" playsinline preload="auto"></video>
+        <canvas id="demoCanvas" width="960" height="540" aria-label="内置英语访谈示例画面"></canvas>
+
+        <!-- Interactive Bilingual Overlay Subtitle -->
+        <div id="subtitleOverlay" class="subtitle-overlay">
+          <div id="overlayEn" class="overlay-en"></div>
+          <div id="overlayZh" class="overlay-zh"></div>
+        </div>
+
+        <!-- Draggable & Resizable Subtitle Mask Bar -->
+        <div id="maskBar" class="mask-bar hidden" data-style="solid" role="region" aria-label="字幕遮罩条">
+          <div class="mask-toolbar">
+            <span class="mask-drag-label">⋮⋮ 字幕遮罩条（可拖拽移动 / 右下角缩放）</span>
+            <div class="mask-actions">
+              <button class="mask-mini-btn active" data-mask-style="solid" type="button">纯黑</button>
+              <button class="mask-mini-btn" data-mask-style="blur" type="button">模糊</button>
+              <button class="mask-mini-btn" data-mask-style="tint" type="button">半透</button>
+              <button id="maskPeekBtn" class="mask-mini-btn" type="button" title="按住或按 Alt 临时偷看">按住偷看</button>
+              <button id="maskCloseBtn" class="mask-mini-btn" type="button" aria-label="关闭遮罩条">✕</button>
+            </div>
+          </div>
+          <div class="mask-hint">盲听训练中 · 按住 Alt 键或“按住偷看”临时显示字幕</div>
+          <div id="maskResizeHandle" class="mask-resize-handle" title="拖拽调整遮罩条尺寸"></div>
+        </div>
+
+        <div id="jumpToast" class="jump-toast" role="status" aria-live="polite"></div>
+      </div>
+
+      <!-- Precision Playback & Subtitle Control Bar -->
+      <div class="control-card">
+        <div id="timelineWrap" class="timeline-wrap" role="slider" aria-label="播放进度条" tabindex="0">
+          <div class="timeline-track">
+            <div id="timelineLoopBand" class="timeline-loop-band"></div>
+            <div id="timelineProgress" class="timeline-progress" style="width: 0%"></div>
+            <div id="timelineMarkers" class="timeline-markers"></div>
+            <div id="timelineThumb" class="timeline-thumb" style="left: 0%"></div>
+          </div>
+        </div>
+
+        <div class="controls-row">
+          <div class="controls-group">
+            <button id="prevCueBtn" class="btn" type="button" title="上一句 (←)">上一句</button>
+            <button id="playPauseBtn" class="btn btn-primary" type="button" title="播放 / 暂停 (Space)">▶ 播放</button>
+            <button id="replayCueBtn" class="btn" type="button" title="重播当前句 (R)">↺ 重播句</button>
+            <button id="nextCueBtn" class="btn" type="button" title="下一句 (→)">下一句</button>
+            <span id="timecode" class="timecode">00:00.0 / 01:00.8</span>
+          </div>
+
+          <div class="controls-group">
+            <button id="loopCueBtn" class="btn btn-toggle" type="button" title="单句循环 (L)">单句循环</button>
+            <button id="autoPauseBtn" class="btn btn-toggle" type="button" title="每句播完自动暂停">句末暂停</button>
+            <button id="demoVoiceBtn" class="btn btn-toggle active" type="button" title="内置示例朗读语音开关">示例朗读</button>
+            <select id="speedSelect" class="speed-select" aria-label="播放倍速">
+              <option value="0.6">0.6x</option>
+              <option value="0.75">0.75x</option>
+              <option value="0.9">0.9x</option>
+              <option value="1" selected>1.0x</option>
+              <option value="1.25">1.25x</option>
+              <option value="1.5">1.5x</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="divider-line"></div>
+
+        <div class="controls-row">
+          <div class="controls-group">
+            <span style="font-size:12px;color:var(--text-secondary);">字幕显示</span>
+            <div id="subModeGroup" class="segmented" role="group" aria-label="字幕显示模式">
+              <button type="button" data-sub-mode="both" class="active">双语</button>
+              <button type="button" data-sub-mode="en">仅英文</button>
+              <button type="button" data-sub-mode="zh">仅中文</button>
+              <button type="button" data-sub-mode="none">隐藏字幕</button>
+            </div>
+          </div>
+
+          <div class="controls-group">
+            <button id="maskToggleBtn" class="btn btn-toggle" type="button" title="切换视频字幕遮罩条 (M)">遮罩条</button>
+            <button id="blindListBtn" class="btn btn-toggle" type="button" title="模糊下方台本列表以便纯听力训练">台本盲听</button>
+            <button id="demoHardSubBtn" class="btn btn-toggle" type="button" title="在示例画面中模拟视频自带硬字幕，方便体验遮罩条">模拟硬字幕</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Interactive Bilingual Transcript -->
+      <section class="transcript-card" aria-label="逐句交互台本">
+        <div class="panel-header">
+          <h2 class="panel-title">
+            <span>逐句交互台本</span>
+            <span id="cueCountBadge" class="count-badge">10 句</span>
+          </h2>
+          <div class="controls-group">
+            <span style="font-size:12px;color:var(--text-muted);">点击时间戳播整句 · 点击任意单词精准定位</span>
+            <button id="autoScrollBtn" class="btn btn-toggle active" type="button" style="height:28px;font-size:12px;">自动跟随</button>
+          </div>
+        </div>
+        <div id="transcriptList" class="transcript-list"></div>
+      </section>
+    </section>
+
+    <!-- Right Column: Contextual Vocabulary Sidebar -->
+    <aside class="vocab-sidebar" aria-label="当前语境生词辅助列表">
+      <div class="vocab-header">
+        <div class="vocab-header-top">
+          <h2 class="panel-title">
+            <span>语境生词辅助</span>
+            <span id="vocabCountBadge" class="count-badge">0</span>
+          </h2>
+          <button id="exportVocabBtn" class="chip-btn" type="button" title="导出生词本为 CSV">导出 CSV</button>
+        </div>
+
+        <div id="vocabTabs" class="vocab-tabs" role="tablist">
+          <button type="button" class="vocab-tab active" data-vocab-tab="context" role="tab">当前语境</button>
+          <button type="button" class="vocab-tab" data-vocab-tab="all" role="tab">本片生词</button>
+          <button type="button" class="vocab-tab" data-vocab-tab="saved" role="tab">生词本</button>
+        </div>
+
+        <input id="vocabSearchInput" class="vocab-search" type="search" placeholder="筛选生词或释义…" aria-label="筛选生词" />
+      </div>
+
+      <div id="vocabScroll" class="vocab-scroll"></div>
+    </aside>
+  </main>
+
+  <!-- Upload Modal -->
+  <div id="uploadModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="uploadModalTitle">导入本地视频与中英双语字幕</h2>
+        <button id="closeUploadBtn" class="btn btn-icon" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="upload-field">
+          <label for="videoFileInput">1. 选择英语视频文件（必填或仅导字幕）</label>
+          <small>支持浏览器可播放的 MP4 / WebM / MOV 等格式，完全在本地处理，不上传服务器。</small>
+          <input id="videoFileInput" type="file" accept="video/*,audio/*" />
+        </div>
+
+        <div class="upload-field">
+          <label for="subFileInput">2. 选择双语字幕文件（.srt / .vtt / .ass）</label>
+          <small>自动识别同一时间轴内的英文行与中文行，并按词级估算时间戳实现点词跳转。</small>
+          <input id="subFileInput" type="file" accept=".srt,.vtt,.ass,.ssa,.txt" />
+        </div>
+
+        <div class="upload-field">
+          <label for="zhSubFileInput">3. 可选：单独的中文外挂字幕（如中英分属两个文件）</label>
+          <small>若第 2 步仅上传了英文字幕，可在此补充中文 .srt/.vtt，系统会按时间轴自动对齐合并。</small>
+          <input id="zhSubFileInput" type="file" accept=".srt,.vtt,.ass,.ssa,.txt" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="resetDemoBtn" class="btn" type="button">恢复黄仁勋访谈实例</button>
+        <div class="controls-group">
+          <button id="cancelUploadBtn" class="btn" type="button">取消</button>
+          <button id="applyUploadBtn" class="btn btn-primary" type="button">开始精听</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal -->
+  <div id="helpModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="helpModalTitle">
+    <div class="modal-dialog" style="max-width:420px;">
+      <div class="modal-header">
+        <h2 id="helpModalTitle">快捷键说明</h2>
+        <button id="closeHelpBtn" class="btn btn-icon" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="shortcut-grid">
+          <kbd>Space</kbd><span>播放 / 暂停</span>
+          <kbd>←</kbd><span>上一句并回放</span>
+          <kbd>→</kbd><span>下一句并回放</span>
+          <kbd>R</kbd><span>重播当前句</span>
+          <kbd>L</kbd><span>开启 / 关闭单句循环</span>
+          <kbd>M</kbd><span>开启 / 关闭字幕遮罩条</span>
+          <kbd>Alt (按住)</kbd><span>临时偷看被遮罩条遮挡的字幕</span>
+          <kbd>S</kbd><span>循环切换字幕模式（双语/仅英/仅中/隐藏）</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./lexicon.js"></script>
+  <script src="./demo-data.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
