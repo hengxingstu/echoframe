@@ -1259,40 +1259,166 @@
     el.cancelUploadBtn.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
     el.applyUploadBtn.addEventListener("click", applyLocalUploads);
     el.resetDemoBtn.addEventListener("click", () => {
-      bootstrapDefaultProject();
+      state.desktopVideoPath = null;
+      if (window.echoframeDesktop?.clearLastSession) {
+        window.echoframeDesktop.clearLastSession();
+      }
+      loadProject(Demo.buildDemoProject());
       el.uploadModal.classList.add("hidden");
-      showToast("已恢复内置示例");
+      showToast("已恢复内置英语访谈示例");
     });
 
-    // Electron native open dialog with automatic same-folder subtitle pairing
+    function getMaskRectPercentages() {
+      const stageRect = el.videoStage.getBoundingClientRect();
+      const barRect = el.maskBar.getBoundingClientRect();
+      if (!stageRect.width || !stageRect.height || el.maskBar.classList.contains("hidden")) {
+        return null;
+      }
+      return {
+        leftPct: Number((((barRect.left - stageRect.left) / stageRect.width) * 100).toFixed(2)),
+        topPct: Number((((barRect.top - stageRect.top) / stageRect.height) * 100).toFixed(2)),
+        widthPct: Number(((barRect.width / stageRect.width) * 100).toFixed(2)),
+        heightPct: Number(((barRect.height / stageRect.height) * 100).toFixed(2))
+      };
+    }
+
+    function applyMaskRectPercentages(rect) {
+      if (!rect) return;
+      el.maskBar.style.bottom = "auto";
+      el.maskBar.style.left = `${rect.leftPct}%`;
+      el.maskBar.style.top = `${rect.topPct}%`;
+      el.maskBar.style.width = `${rect.widthPct}%`;
+      el.maskBar.style.height = `${rect.heightPct}%`;
+    }
+
+    function saveDesktopSessionProgress() {
+      if (!window.echoframeDesktop?.saveSessionProgress || !state.desktopVideoPath) return;
+      window.echoframeDesktop.saveSessionProgress({
+        videoPath: state.desktopVideoPath,
+        time: state.currentTime,
+        rate: state.playbackRate,
+        subMode: state.subMode,
+        maskEnabled: state.maskEnabled,
+        maskStyle: state.maskStyle,
+        maskRect: getMaskRectPercentages()
+      });
+    }
+
+    function applyDesktopVideoPayload(picked, { isAutoResume = false } = {}) {
+      if (!picked) return;
+      state.desktopVideoPath = picked.videoPath || null;
+
+      let cues = [];
+      if (picked.primarySub?.text) {
+        cues = Core.parseSubtitles(picked.primarySub.text);
+        if (picked.secondaryZhSub?.text) {
+          cues = Core.mergeBilingualCues(cues, Core.parseSubtitles(picked.secondaryZhSub.text));
+        }
+      }
+
+      loadProject({
+        title: picked.title,
+        isDemo: false,
+        duration: cues.length ? cues[cues.length - 1].end : 60,
+        cues,
+        videoObjectUrl: picked.videoUrl,
+        hasBurnedInSubs: !cues.length
+      });
+
+      const saved = picked.savedProgress;
+      if (saved) {
+        if (saved.rate) {
+          state.playbackRate = saved.rate;
+          el.speedSelect.value = String(saved.rate);
+          el.videoPlayer.playbackRate = saved.rate;
+        }
+        if (saved.subMode) {
+          setSubtitleMode(saved.subMode);
+        }
+        if (saved.maskStyle) {
+          state.maskStyle = saved.maskStyle;
+          el.maskBar.dataset.style = saved.maskStyle;
+          el.maskBar.querySelectorAll("[data-mask-style]").forEach((b) => {
+            b.classList.toggle("active", b.dataset.maskStyle === saved.maskStyle);
+          });
+        }
+        if (saved.maskEnabled) {
+          state.maskEnabled = true;
+          el.maskBar.classList.remove("hidden");
+          el.maskToggleBtn.classList.add("active");
+          if (saved.maskRect) applyMaskRectPercentages(saved.maskRect);
+        }
+        if (saved.time > 0.5) {
+          const resumeAt = saved.time;
+          el.videoPlayer.addEventListener(
+            "loadedmetadata",
+            () => {
+              seekTo(resumeAt, { autoplay: false });
+            },
+            { once: true }
+          );
+        }
+      }
+
+      if (isAutoResume) {
+        showToast(`已自动恢复上次学习：${picked.title}`);
+      } else {
+        showToast(
+          cues.length
+            ? `已打开 ${picked.title}，并自动匹配 ${cues.length} 句字幕`
+            : `已打开 ${picked.title}（同目录未找到同名字幕，可按 Ctrl+Shift+O 导入）`
+        );
+      }
+    }
+
+    // Electron native open dialog, menu hooks & session auto-save
     const desktopOpenBtn = document.getElementById("desktopOpenVideoBtn");
     if (window.echoframeDesktop?.isElectron && desktopOpenBtn) {
       desktopOpenBtn.style.display = "";
       el.openUploadBtn.classList.remove("btn-primary");
-      desktopOpenBtn.addEventListener("click", async () => {
+
+      const triggerDesktopOpenVideo = async () => {
         const picked = await window.echoframeDesktop.openVideoWithAutoSub();
-        if (!picked) return;
-        let cues = [];
-        if (picked.primarySub?.text) {
-          cues = Core.parseSubtitles(picked.primarySub.text);
-          if (picked.secondaryZhSub?.text) {
-            cues = Core.mergeBilingualCues(cues, Core.parseSubtitles(picked.secondaryZhSub.text));
-          }
-        }
+        if (picked) applyDesktopVideoPayload(picked);
+      };
+
+      const triggerDesktopOpenSubtitle = async () => {
+        const sub = await window.echoframeDesktop.openSubtitleFile();
+        if (!sub?.text) return;
+        const cues = Core.parseSubtitles(sub.text);
         loadProject({
-          title: picked.title,
-          isDemo: false,
-          duration: cues.length ? cues[cues.length - 1].end : 60,
+          title: state.title || sub.name,
+          isDemo: state.isDemo,
+          duration: state.duration || (cues.length ? cues[cues.length - 1].end : 60),
           cues,
-          videoObjectUrl: picked.videoUrl,
-          hasBurnedInSubs: !cues.length
+          videoObjectUrl: state.objectUrl,
+          hasBurnedInSubs: false
         });
-        showToast(
-          cues.length
-            ? `已打开 ${picked.title}，并自动匹配 ${cues.length} 句字幕`
-            : `已打开 ${picked.title}（同目录未找到同名字幕，可手动导入）`
-        );
+        showToast(`已加载外挂字幕：${sub.name}（${cues.length} 句）`);
+      };
+
+      desktopOpenBtn.addEventListener("click", triggerDesktopOpenVideo);
+
+      window.echoframeDesktop.onMenuAction("menu:open-video", triggerDesktopOpenVideo);
+      window.echoframeDesktop.onMenuAction("menu:open-subtitle", triggerDesktopOpenSubtitle);
+      window.echoframeDesktop.onMenuAction("menu:open-recent", async (filePath) => {
+        const picked = await window.echoframeDesktop.openVideoByPath(filePath);
+        if (picked) applyDesktopVideoPayload(picked);
+        else showToast("该本地视频文件已移动或删除");
       });
+      window.echoframeDesktop.onMenuAction("menu:reset-demo", () => {
+        state.desktopVideoPath = null;
+        window.echoframeDesktop.clearLastSession();
+        loadProject(Demo.buildDemoProject());
+        showToast("已恢复内置英语访谈示例");
+      });
+
+      // Save progress periodically & before window close
+      setInterval(() => {
+        if (state.isPlaying && state.desktopVideoPath) saveDesktopSessionProgress();
+      }, 2500);
+      el.videoPlayer.addEventListener("pause", saveDesktopSessionProgress);
+      window.addEventListener("beforeunload", saveDesktopSessionProgress);
     }
 
     // Drag & drop local video / subtitle files directly onto the window
@@ -1306,6 +1432,18 @@
       const videoFile = files.find((f) => /\.(mp4|webm|mov|m4v|mkv|ogg|mp3|wav|m4a)$/i.test(f.name));
       const subFiles = files.filter((f) => /\.(srt|vtt|ass|ssa)$/i.test(f.name));
       if (!videoFile && !subFiles.length) return;
+
+      // In Electron, resolve real OS path so dragging a video auto-pairs sibling subtitles & persists recent history
+      if (videoFile && !subFiles.length && window.echoframeDesktop?.getPathForFile) {
+        const realPath = window.echoframeDesktop.getPathForFile(videoFile);
+        if (realPath) {
+          const picked = await window.echoframeDesktop.openVideoByPath(realPath);
+          if (picked) {
+            applyDesktopVideoPayload(picked);
+            return;
+          }
+        }
+      }
 
       let cues = state.cues;
       if (subFiles.length) {
@@ -1379,10 +1517,25 @@
         el.maskBar.classList.remove("peeking");
       }
     });
+
+    // Bootstrap helper exposed to startup
+    window.__echoframeApplyDesktopSession = applyDesktopVideoPayload;
   }
 
-  // Fallback cleanly to built-in synthetic studio demo if optional local MP4 is absent (e.g. fresh git clone)
+  // Startup: in Electron auto-resume last video if available; otherwise load built-in demo immediately
   async function bootstrapDefaultProject() {
+    if (window.echoframeDesktop?.getInitialState) {
+      try {
+        const initState = await window.echoframeDesktop.getInitialState();
+        if (initState?.lastSession && window.__echoframeApplyDesktopSession) {
+          window.__echoframeApplyDesktopSession(initState.lastSession, { isAutoResume: true });
+          return;
+        }
+      } catch {
+        // Fall through to demo
+      }
+    }
+
     const sample = Demo.buildBilibiliSampleProject();
     if (window.location.protocol.startsWith("http")) {
       try {

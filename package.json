@@ -1,7 +1,7 @@
 {
   "name": "echoframe",
   "productName": "EchoFrame",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "EchoFrame (回声帧) — Sentence & word-level interactive bilingual video language learning desktop app.",
   "main": "electron/main.js",
   "author": "EchoFrame Contributors",
@@ -17,7 +17,9 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
+    "smoke": "electron . --smoke-test --no-sandbox",
     "web": "python3 server.py 8765",
+    "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:win": "electron-builder --win",
     "dist:mac": "electron-builder --mac",
@@ -30,8 +32,10 @@
   "build": {
     "appId": "com.echoframe.app",
     "productName": "EchoFrame",
+    "icon": "build/icon.png",
     "directories": {
-      "output": "dist"
+      "output": "dist",
+      "buildResources": "build"
     },
     "files": [
       "index.html",
@@ -39,6 +43,7 @@
       "lexicon.js",
       "demo-data.js",
       "app.js",
+      "build/icon.png",
       "electron/**/*",
       "LICENSE",
       "package.json"
@@ -52,8 +57,17 @@
     },
     "win": {
       "target": [
+        "portable",
         "nsis"
       ]
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-win-portable.exe"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "${productName}-${version}-win-setup.exe"
     },
     "linux": {
       "category": "Education",

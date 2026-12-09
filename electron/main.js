@@ -1,10 +1,44 @@
-const { app, BrowserWindow, dialog, ipcMain } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 const VIDEO_EXTENSIONS = ["mp4", "webm", "mov", "m4v", "mkv", "ogg", "mp3", "wav", "m4a"];
 const SUBTITLE_EXTENSIONS = ["srt", "vtt", "ass", "ssa"];
+const MAX_RECENT_FILES = 8;
+
+let mainWindow = null;
+
+function getStateFilePath() {
+  return path.join(app.getPath("userData"), "echoframe-state.json");
+}
+
+function readPersistedState() {
+  try {
+    const p = getStateFilePath();
+    if (!fs.existsSync(p)) {
+      return { lastVideoPath: null, recentFiles: [], progressByPath: {} };
+    }
+    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+    return {
+      lastVideoPath: parsed.lastVideoPath || null,
+      recentFiles: Array.isArray(parsed.recentFiles) ? parsed.recentFiles : [],
+      progressByPath: parsed.progressByPath && typeof parsed.progressByPath === "object" ? parsed.progressByPath : {}
+    };
+  } catch {
+    return { lastVideoPath: null, recentFiles: [], progressByPath: {} };
+  }
+}
+
+function writePersistedState(state) {
+  try {
+    const p = getStateFilePath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(state, null, 2), "utf8");
+  } catch {
+    // Ignore disk write errors
+  }
+}
 
 /**
  * Scan the same directory as the selected video for matching bilingual or EN/ZH subtitle files.
@@ -28,13 +62,11 @@ function findMatchingSubtitles(videoPath) {
     return null;
   };
 
-  // 1. Exact stem match (e.g., interview.srt / interview.vtt / interview.ass)
   for (const ext of SUBTITLE_EXTENSIONS) {
     const exact = tryRead(path.join(dir, `${stem}.${ext}`));
     if (exact) return { primary: exact, secondaryZh: null };
   }
 
-  // 2. Bilingual suffix variants (e.g., interview.en.srt + interview.zh.srt)
   const enTags = [".en", ".eng", ".en-US", ".en-GB", ".bilingual", ".bi"];
   const zhTags = [".zh", ".zh-CN", ".zh-Hans", ".chs", ".cn"];
 
@@ -71,14 +103,144 @@ function findMatchingSubtitles(videoPath) {
   return { primary, secondaryZh };
 }
 
+function loadVideoPayload(videoPath) {
+  if (!videoPath || !fs.existsSync(videoPath) || !fs.statSync(videoPath).isFile()) {
+    return null;
+  }
+
+  const matched = findMatchingSubtitles(videoPath);
+  const persisted = readPersistedState();
+  const title = path.basename(videoPath);
+  const savedProgress = persisted.progressByPath[videoPath] || null;
+
+  // Update recent files list
+  const existing = persisted.recentFiles.filter((r) => r.path !== videoPath);
+  persisted.recentFiles = [
+    {
+      title,
+      path: videoPath,
+      lastTime: savedProgress?.time || 0,
+      updatedAt: Date.now()
+    },
+    ...existing
+  ].slice(0, MAX_RECENT_FILES);
+  persisted.lastVideoPath = videoPath;
+  writePersistedState(persisted);
+  buildAppMenu();
+
+  return {
+    title,
+    videoPath,
+    videoUrl: pathToFileURL(videoPath).href,
+    primarySub: matched.primary,
+    secondaryZhSub: matched.secondaryZh,
+    savedProgress,
+    recentFiles: persisted.recentFiles
+  };
+}
+
+function sendMenuAction(channel, payload = null) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, payload);
+  }
+}
+
+function buildAppMenu() {
+  const persisted = readPersistedState();
+  const recentSubmenu = persisted.recentFiles.length
+    ? [
+        ...persisted.recentFiles.map((item) => ({
+          label: item.title,
+          click: () => sendMenuAction("menu:open-recent", item.path)
+        })),
+        { type: "separator" },
+        {
+          label: "清空最近记录",
+          click: () => {
+            const next = readPersistedState();
+            next.recentFiles = [];
+            next.lastVideoPath = null;
+            writePersistedState(next);
+            buildAppMenu();
+            sendMenuAction("menu:recent-updated", []);
+          }
+        }
+      ]
+    : [{ label: "暂无最近打开的视频", enabled: false }];
+
+  const isMac = process.platform === "darwin";
+  const template = [
+    ...(isMac
+      ? [
+          {
+            label: app.name,
+            submenu: [
+              { role: "about", label: "关于 EchoFrame" },
+              { type: "separator" },
+              { role: "hide", label: "隐藏" },
+              { role: "hideOthers", label: "隐藏其他" },
+              { role: "unhide", label: "全部显示" },
+              { type: "separator" },
+              { role: "quit", label: "退出 EchoFrame" }
+            ]
+          }
+        ]
+      : []),
+    {
+      label: "文件",
+      submenu: [
+        {
+          label: "打开本地视频（自动匹配字幕）…",
+          accelerator: "CmdOrCtrl+O",
+          click: () => sendMenuAction("menu:open-video")
+        },
+        {
+          label: "加载外挂字幕文件…",
+          accelerator: "CmdOrCtrl+Shift+O",
+          click: () => sendMenuAction("menu:open-subtitle")
+        },
+        {
+          label: "最近学习",
+          submenu: recentSubmenu
+        },
+        { type: "separator" },
+        {
+          label: "恢复内置英语访谈示例",
+          click: () => sendMenuAction("menu:reset-demo")
+        },
+        ...(isMac ? [] : [{ type: "separator" }, { role: "quit", label: "退出" }])
+      ]
+    },
+    {
+      label: "视图",
+      submenu: [
+        { role: "reload", label: "重新加载" },
+        { role: "togglefullscreen", label: "切换全屏" },
+        { type: "separator" },
+        { role: "zoomIn", label: "放大界面" },
+        { role: "zoomOut", label: "缩小界面" },
+        { role: "resetZoom", label: "重置缩放" },
+        { type: "separator" },
+        { role: "toggleDevTools", label: "开发者工具" }
+      ]
+    }
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 function createWindow() {
-  const win = new BrowserWindow({
-    width: 1280,
-    height: 820,
+  const iconPath = path.join(__dirname, "..", "build", "icon.png");
+
+  mainWindow = new BrowserWindow({
+    width: 1320,
+    height: 840,
     minWidth: 900,
     minHeight: 620,
     title: "EchoFrame 回声帧",
-    autoHideMenuBar: true,
+    icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    backgroundColor: "#14161a",
+    show: false,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -87,15 +249,38 @@ function createWindow() {
     }
   });
 
-  win.loadFile(path.join(__dirname, "..", "index.html"));
+  mainWindow.once("ready-to-show", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+    }
+  });
+
+  mainWindow.loadFile(path.join(__dirname, "..", "index.html"));
 
   if (process.argv.includes("--dev")) {
-    win.webContents.openDevTools({ mode: "detach" });
+    mainWindow.webContents.openDevTools({ mode: "detach" });
   }
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
 }
 
-ipcMain.handle("dialog:openVideoWithAutoSub", async () => {
-  const res = await dialog.showOpenDialog({
+// IPC Handlers
+ipcMain.handle("desktop:getInitialState", () => {
+  const persisted = readPersistedState();
+  let lastSession = null;
+  if (persisted.lastVideoPath && fs.existsSync(persisted.lastVideoPath)) {
+    lastSession = loadVideoPayload(persisted.lastVideoPath);
+  }
+  return {
+    recentFiles: persisted.recentFiles.filter((r) => fs.existsSync(r.path)),
+    lastSession
+  };
+});
+
+ipcMain.handle("desktop:openVideoWithAutoSub", async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
     title: "选择本地英语视频（自动匹配同目录双语字幕）",
     properties: ["openFile"],
     filters: [
@@ -105,21 +290,15 @@ ipcMain.handle("dialog:openVideoWithAutoSub", async () => {
   });
 
   if (res.canceled || !res.filePaths.length) return null;
-
-  const videoPath = res.filePaths[0];
-  const matched = findMatchingSubtitles(videoPath);
-
-  return {
-    title: path.basename(videoPath),
-    videoPath,
-    videoUrl: pathToFileURL(videoPath).href,
-    primarySub: matched.primary,
-    secondaryZhSub: matched.secondaryZh
-  };
+  return loadVideoPayload(res.filePaths[0]);
 });
 
-ipcMain.handle("dialog:openSubtitleFile", async () => {
-  const res = await dialog.showOpenDialog({
+ipcMain.handle("desktop:openVideoByPath", (_event, videoPath) => {
+  return loadVideoPayload(videoPath);
+});
+
+ipcMain.handle("desktop:openSubtitleFile", async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
     title: "选择字幕文件 (.srt / .vtt / .ass)",
     properties: ["openFile"],
     filters: [
@@ -129,7 +308,6 @@ ipcMain.handle("dialog:openSubtitleFile", async () => {
   });
 
   if (res.canceled || !res.filePaths.length) return null;
-
   const subPath = res.filePaths[0];
   return {
     name: path.basename(subPath),
@@ -138,14 +316,83 @@ ipcMain.handle("dialog:openSubtitleFile", async () => {
   };
 });
 
-app.whenReady().then(() => {
-  createWindow();
+ipcMain.handle("desktop:saveSessionProgress", (_event, payload) => {
+  if (!payload || !payload.videoPath) return false;
+  const persisted = readPersistedState();
+  persisted.progressByPath[payload.videoPath] = {
+    time: Number(payload.time) || 0,
+    rate: Number(payload.rate) || 1,
+    subMode: payload.subMode || "both",
+    maskEnabled: Boolean(payload.maskEnabled),
+    maskStyle: payload.maskStyle || "solid",
+    maskRect: payload.maskRect || null,
+    updatedAt: Date.now()
+  };
+  persisted.recentFiles = persisted.recentFiles.map((r) =>
+    r.path === payload.videoPath ? { ...r, lastTime: Number(payload.time) || 0 } : r
+  );
+  writePersistedState(persisted);
+  return true;
+});
 
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+ipcMain.handle("desktop:clearLastSession", () => {
+  const persisted = readPersistedState();
+  persisted.lastVideoPath = null;
+  writePersistedState(persisted);
+  return true;
+});
+
+ipcMain.handle("desktop:openExternal", (_event, url) => {
+  if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+    return shell.openExternal(url);
+  }
+  return false;
+});
+
+// Handle single-instance lock & file open from CLI args
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on("second-instance", (_event, argv) => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+      const maybeFile = argv.find((arg) => /\.(mp4|webm|mov|m4v|mkv|ogg|mp3|wav|m4a)$/i.test(arg) && fs.existsSync(arg));
+      if (maybeFile) sendMenuAction("menu:open-recent", maybeFile);
+    }
   });
-});
 
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") app.quit();
-});
+  app.whenReady().then(() => {
+    buildAppMenu();
+    createWindow();
+
+    // Smoke-test mode for automated verification
+    if (process.argv.includes("--smoke-test")) {
+      mainWindow.webContents.once("did-finish-load", async () => {
+        try {
+          const check = await mainWindow.webContents.executeJavaScript(`({
+            title: document.title,
+            hasDesktopBridge: Boolean(window.echoframeDesktop && window.echoframeDesktop.isElectron),
+            cueCount: document.querySelectorAll('.cue-row').length,
+            vocabCount: document.querySelectorAll('.vocab-card').length,
+            desktopBtnVisible: getComputedStyle(document.getElementById('desktopOpenVideoBtn')).display !== 'none'
+          })`);
+          console.log("ELECTRON_SMOKE_OK", JSON.stringify(check));
+          app.exit(0);
+        } catch (err) {
+          console.error("ELECTRON_SMOKE_FAIL", err);
+          app.exit(1);
+        }
+      });
+    }
+
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") app.quit();
+  });
+}
