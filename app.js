@@ -42,12 +42,24 @@
     customNotes: loadJsonObj(STORAGE_NOTES_KEY),
     objectUrl: null,
     demoAudioUrl: null,
+    demoAudioBlobUrl: null,
     demoAudioReady: false,
+    demoClockMode: "timer", // native | audio | timer
+    nativePollTs: 0,
+    clipStopTimer: null,
     rafId: null,
     lastFrameTs: 0,
     lastSpokenCueId: -1,
     toastTimer: null
   };
+
+  function getNativeAndroidAudio() {
+    const cap = window.Capacitor;
+    if (cap && cap.Plugins && cap.Plugins.EchoFrameAudio) {
+      return cap.Plugins.EchoFrameAudio;
+    }
+    return null;
+  }
 
   // DOM References
   const el = {
@@ -138,34 +150,30 @@
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => {
       el.jumpToast.classList.remove("visible");
-    }, 1800);
+    }, 2000);
   }
 
   function cancelSpeech() {
-    if (window.EchoFrameAndroidTTS && typeof window.EchoFrameAndroidTTS.stop === "function") {
-      try {
-        window.EchoFrameAndroidTTS.stop();
-      } catch {
-        // Ignore bridge errors
-      }
+    const nativeAudio = getNativeAndroidAudio();
+    if (nativeAudio && typeof nativeAudio.stopSpeech === "function") {
+      nativeAudio.stopSpeech().catch(() => {});
     }
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
   }
 
-  function speakText(text, rate = 1, { isUserAction = false } = {}) {
+  async function speakText(text, rate = 1, { isUserAction = false, fallbackOcc = null } = {}) {
     if (!text) return;
     const clampedRate = Math.max(0.5, Math.min(2, rate));
 
-    if (window.EchoFrameAndroidTTS && typeof window.EchoFrameAndroidTTS.isAvailable === "function") {
+    const nativeAudio = getNativeAndroidAudio();
+    if (nativeAudio && typeof nativeAudio.speak === "function") {
       try {
-        if (window.EchoFrameAndroidTTS.isAvailable()) {
-          const ok = window.EchoFrameAndroidTTS.speak(text, clampedRate);
-          if (ok) return;
-        }
+        const res = await nativeAudio.speak({ text, rate: clampedRate });
+        if (res && res.spoken) return;
       } catch {
-        // Fall through to Web Speech or warning toast
+        // Fall through
       }
     }
 
@@ -178,8 +186,19 @@
       return;
     }
 
+    // On Android devices without an English TTS pack installed, play the word's original audio clip
+    if (isUserAction && fallbackOcc && Number.isInteger(fallbackOcc.cueId)) {
+      showToast(`使用原片朗读 "${text}"`);
+      seekToWord(fallbackOcc.cueId, fallbackOcc.wordIndex);
+      clearTimeout(state.clipStopTimer);
+      state.clipStopTimer = setTimeout(() => {
+        if (state.isPlaying) pausePlayback();
+      }, 1450);
+      return;
+    }
+
     if (isUserAction) {
-      showToast("当前设备未启用英文语音引擎，可点击 ▶ 听原片发音");
+      showToast("设备未安装英文语音包，可点击 ▶ 听原片发音");
     }
   }
 
@@ -194,7 +213,32 @@
     }
   }
 
-  // Load project data (Real Video, Bilibili Instance, or Synthetic Demo)
+  // Fetch demo audio into an in-memory Blob URL so HTML5 <audio> never hits HTTP Range quirks
+  async function preloadDemoAudioBlob(url) {
+    if (!url || !el.demoAudio) return;
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const buf = await resp.arrayBuffer();
+      if (state.demoAudioUrl !== url) return; // Project changed while loading
+      if (state.demoAudioBlobUrl) {
+        URL.revokeObjectURL(state.demoAudioBlobUrl);
+      }
+      state.demoAudioBlobUrl = URL.createObjectURL(new Blob([buf], { type: "audio/mpeg" }));
+      el.demoAudio.src = state.demoAudioBlobUrl;
+      el.demoAudio.muted = !state.demoVoiceEnabled;
+      el.demoAudio.volume = 1;
+      el.demoAudio.playbackRate = state.playbackRate;
+      el.demoAudio.load();
+    } catch {
+      if (state.demoAudioUrl === url) {
+        el.demoAudio.src = url;
+        el.demoAudio.load();
+      }
+    }
+  }
+
+  // Load project data (Real Video, Bilibili Instance, or Built-in Demo)
   function loadProject({
     title,
     isDemo,
@@ -207,6 +251,10 @@
     pausePlayback();
     if (state.objectUrl && state.objectUrl !== videoObjectUrl && state.objectUrl.startsWith("blob:")) {
       URL.revokeObjectURL(state.objectUrl);
+    }
+    if (state.demoAudioBlobUrl) {
+      URL.revokeObjectURL(state.demoAudioBlobUrl);
+      state.demoAudioBlobUrl = null;
     }
 
     state.title = title;
@@ -221,21 +269,17 @@
     state.objectUrl = videoObjectUrl;
     state.demoAudioUrl = isDemo ? demoAudioUrl : null;
     state.demoAudioReady = false;
+    state.demoClockMode = "timer";
 
     el.sourcePill.textContent = title;
     el.demoVoiceBtn.style.display = isDemo ? "" : "none";
     el.demoHardSubBtn.style.display = isDemo ? "" : "none";
 
     if (el.demoAudio) {
-      if (isDemo && demoAudioUrl) {
-        el.demoAudio.src = demoAudioUrl;
-        el.demoAudio.muted = !state.demoVoiceEnabled;
-        el.demoAudio.volume = 1;
-        el.demoAudio.playbackRate = state.playbackRate;
-        el.demoAudio.load();
-      } else {
-        el.demoAudio.pause();
-        el.demoAudio.removeAttribute("src");
+      el.demoAudio.pause();
+      el.demoAudio.removeAttribute("src");
+      if (isDemo && demoAudioUrl && !getNativeAndroidAudio()) {
+        preloadDemoAudioBlob(demoAudioUrl);
       }
     }
 
@@ -285,10 +329,14 @@
 
   // Playback Controls
   function startPlayback(fromWordIndex = null) {
+    clearTimeout(state.clipStopTimer);
+
     if (state.currentTime >= state.duration - 0.05) {
       state.currentTime = 0;
       if (!state.isDemo && state.objectUrl) el.videoPlayer.currentTime = 0;
-      if (state.isDemo && state.demoAudioUrl && el.demoAudio) el.demoAudio.currentTime = 0;
+      if (state.isDemo && state.demoAudioUrl && el.demoAudio && el.demoAudio.src) {
+        try { el.demoAudio.currentTime = 0; } catch {}
+      }
     }
 
     state.isPlaying = true;
@@ -317,54 +365,102 @@
 
     const startFallbackTimerDemo = () => {
       if (!state.isPlaying || !state.isDemo) return;
+      state.demoClockMode = "timer";
       state.lastFrameTs = performance.now();
       const cue = state.cues[state.activeCueIndex];
       if (cue) {
         state.lastSpokenCueId = cue.id;
         speakDemoFromWord(cue, fromWordIndex ?? Math.max(0, state.activeWordIndex));
       }
-      runDemoLoop(false);
+      runDemoLoop("timer");
     };
 
-    if (state.demoAudioUrl && el.demoAudio) {
+    // Tier 1 (Android Capacitor): Play demo MP3 directly via native Android MediaPlayer
+    const nativeAudio = getNativeAndroidAudio();
+    if (state.demoAudioUrl && nativeAudio && typeof nativeAudio.playAsset === "function") {
       cancelSpeech();
-      el.demoAudio.muted = !state.demoVoiceEnabled;
-      el.demoAudio.volume = 1;
-      el.demoAudio.playbackRate = state.playbackRate;
-      if (Math.abs(el.demoAudio.currentTime - state.currentTime) > 0.12) {
-        try {
-          el.demoAudio.currentTime = state.currentTime;
-        } catch {
-          // Ignore seek errors before audio metadata ready
-        }
+      const assetName = state.demoAudioUrl.replace(/^\.\//, "");
+      nativeAudio
+        .playAsset({
+          asset: assetName,
+          positionMs: Math.round(state.currentTime * 1000),
+          rate: state.playbackRate,
+          muted: !state.demoVoiceEnabled
+        })
+        .then((res) => {
+          if (!state.isPlaying || !state.isDemo) {
+            nativeAudio.pauseAsset().catch(() => {});
+            return;
+          }
+          if (res && res.durationMs > 0) {
+            state.duration = Math.max(state.duration, res.durationMs / 1000);
+          }
+          state.demoClockMode = "native";
+          state.lastFrameTs = performance.now();
+          state.nativePollTs = 0;
+          runDemoLoop("native");
+        })
+        .catch(() => {
+          // Fallback to WebView Blob <audio> if native asset playback ever fails
+          startWebDemoAudio(startFallbackTimerDemo);
+        });
+      return;
+    }
+
+    // Tier 2 (Desktop / Browser): Play Blob-backed HTML5 <audio>
+    startWebDemoAudio(startFallbackTimerDemo);
+  }
+
+  function startWebDemoAudio(onFallback) {
+    if (!state.demoAudioUrl || !el.demoAudio) {
+      onFallback();
+      return;
+    }
+    cancelSpeech();
+    if (!el.demoAudio.src) {
+      el.demoAudio.src = state.demoAudioBlobUrl || state.demoAudioUrl;
+    }
+    el.demoAudio.muted = !state.demoVoiceEnabled;
+    el.demoAudio.volume = 1;
+    el.demoAudio.playbackRate = state.playbackRate;
+    if (Math.abs(el.demoAudio.currentTime - state.currentTime) > 0.12) {
+      try {
+        el.demoAudio.currentTime = state.currentTime;
+      } catch {
+        // Ignore seek errors before metadata loads
       }
-      const audioPromise = el.demoAudio.play();
-      if (audioPromise && typeof audioPromise.then === "function") {
-        audioPromise
-          .then(() => {
-            if (state.isPlaying) {
-              state.demoAudioReady = true;
-              runDemoLoop(true);
-            }
-          })
-          .catch(() => {
-            state.demoAudioReady = false;
-            startFallbackTimerDemo();
-          });
-      } else {
-        state.demoAudioReady = true;
-        runDemoLoop(true);
-      }
+    }
+    const audioPromise = el.demoAudio.play();
+    if (audioPromise && typeof audioPromise.then === "function") {
+      audioPromise
+        .then(() => {
+          if (state.isPlaying) {
+            state.demoAudioReady = true;
+            state.demoClockMode = "audio";
+            runDemoLoop("audio");
+          }
+        })
+        .catch(() => {
+          state.demoAudioReady = false;
+          onFallback();
+        });
     } else {
-      startFallbackTimerDemo();
+      state.demoAudioReady = true;
+      state.demoClockMode = "audio";
+      runDemoLoop("audio");
     }
   }
 
   function pausePlayback() {
+    clearTimeout(state.clipStopTimer);
     state.isPlaying = false;
     el.playPauseBtn.textContent = "▶ 播放";
     cancelSpeech();
 
+    const nativeAudio = getNativeAndroidAudio();
+    if (nativeAudio && typeof nativeAudio.pauseAsset === "function") {
+      nativeAudio.pauseAsset().catch(() => {});
+    }
     if (!state.isDemo && state.objectUrl) {
       el.videoPlayer.pause();
     }
@@ -384,16 +480,22 @@
   }
 
   function seekTo(timeSec, { autoplay = true, wordIndex = null, toast = "" } = {}) {
+    clearTimeout(state.clipStopTimer);
     const clamped = Math.max(0, Math.min(state.duration, timeSec));
     state.currentTime = clamped;
 
     if (!state.isDemo && state.objectUrl) {
       el.videoPlayer.currentTime = clamped;
-    } else if (state.isDemo && state.demoAudioUrl && el.demoAudio) {
-      try {
-        el.demoAudio.currentTime = clamped;
-      } catch {
-        // Ignore seek errors before metadata loads
+    } else if (state.isDemo && state.demoAudioUrl) {
+      const nativeAudio = getNativeAndroidAudio();
+      if (nativeAudio && typeof nativeAudio.seekAsset === "function") {
+        nativeAudio.seekAsset({ positionMs: Math.round(clamped * 1000) }).catch(() => {});
+      } else if (el.demoAudio && el.demoAudio.src) {
+        try {
+          el.demoAudio.currentTime = clamped;
+        } catch {
+          // Ignore seek errors before metadata loads
+        }
       }
     }
 
@@ -463,16 +565,79 @@
     renderVocabSidebar(lookupKey);
   }
 
-  // Demo Animation Loop (master-clocked by real <audio> when available, with timer fallback)
-  function runDemoLoop(useAudioClock = false) {
+  // Demo Animation Loop (native Android MediaPlayer / HTML5 <audio> / timer fallback)
+  function runDemoLoop(mode = "timer") {
     if (state.rafId) cancelAnimationFrame(state.rafId);
 
     const tick = (now) => {
       if (!state.isPlaying || !state.isDemo) return;
       const prevCueIdx = state.activeCueIndex;
       const activeCue = state.cues[prevCueIdx];
-      const audioActive = useAudioClock && state.demoAudioUrl && el.demoAudio && !el.demoAudio.paused;
 
+      if (mode === "native") {
+        const nativeAudio = getNativeAndroidAudio();
+        const dt = Math.min(0.1, (now - state.lastFrameTs) / 1000) * state.playbackRate;
+        state.lastFrameTs = now;
+        let nextTime = state.currentTime + dt;
+
+        // Periodically resync clock to native Android MediaPlayer position
+        if (nativeAudio && now - state.nativePollTs > 140) {
+          state.nativePollTs = now;
+          nativeAudio
+            .getAssetStatus()
+            .then((st) => {
+              if (!state.isPlaying || !state.isDemo || state.demoClockMode !== "native") return;
+              if (st && st.ready) {
+                const posSec = st.positionMs / 1000;
+                if (!st.playing && posSec >= state.duration - 0.35) {
+                  state.currentTime = state.duration;
+                  syncUiToTime(state.duration, false);
+                  pausePlayback();
+                  return;
+                }
+                if (st.playing && Math.abs(posSec - state.currentTime) > 0.16) {
+                  state.currentTime = posSec;
+                }
+              }
+            })
+            .catch(() => {});
+        }
+
+        if (activeCue && nextTime >= activeCue.end - 0.03) {
+          if (state.loopCue) {
+            state.currentTime = activeCue.start;
+            if (nativeAudio) {
+              nativeAudio.seekAsset({ positionMs: Math.round(activeCue.start * 1000) }).catch(() => {});
+            }
+            syncUiToTime(state.currentTime, false);
+            drawDemoCanvas();
+            state.rafId = requestAnimationFrame(tick);
+            return;
+          }
+          if (state.autoPause) {
+            state.currentTime = activeCue.end;
+            syncUiToTime(state.currentTime, false);
+            pausePlayback();
+            showToast("句末已自动暂停 · 按 Space 继续");
+            return;
+          }
+        }
+
+        if (nextTime >= state.duration) {
+          state.currentTime = state.duration;
+          syncUiToTime(state.duration, false);
+          pausePlayback();
+          return;
+        }
+
+        state.currentTime = nextTime;
+        syncUiToTime(nextTime, false);
+        drawDemoCanvas();
+        state.rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      const audioActive = mode === "audio" && state.demoAudioUrl && el.demoAudio && !el.demoAudio.paused;
       if (audioActive) {
         const t = el.demoAudio.currentTime;
         if (activeCue && t >= activeCue.end - 0.03) {
@@ -977,7 +1142,7 @@
     });
 
     actions.querySelector('[data-action="speak"]').addEventListener("click", () => {
-      speakText(item.word, 0.92, { isUserAction: true });
+      speakText(item.word, 0.92, { isUserAction: true, fallbackOcc: bestOcc });
     });
 
     actions.querySelector('[data-action="star"]').addEventListener("click", () => {
@@ -1333,6 +1498,10 @@
     el.demoVoiceBtn.addEventListener("click", () => {
       state.demoVoiceEnabled = !state.demoVoiceEnabled;
       el.demoVoiceBtn.classList.toggle("active", state.demoVoiceEnabled);
+      const nativeAudio = getNativeAndroidAudio();
+      if (nativeAudio && typeof nativeAudio.setAssetMuted === "function") {
+        nativeAudio.setAssetMuted({ muted: !state.demoVoiceEnabled }).catch(() => {});
+      }
       if (state.demoAudioUrl && el.demoAudio) {
         el.demoAudio.muted = !state.demoVoiceEnabled;
       }
@@ -1355,8 +1524,14 @@
       if (!state.isDemo && state.objectUrl) {
         el.videoPlayer.playbackRate = state.playbackRate;
       }
-      if (state.isDemo && state.demoAudioUrl && el.demoAudio) {
-        el.demoAudio.playbackRate = state.playbackRate;
+      if (state.isDemo && state.demoAudioUrl) {
+        const nativeAudio = getNativeAndroidAudio();
+        if (nativeAudio && typeof nativeAudio.setAssetRate === "function") {
+          nativeAudio.setAssetRate({ rate: state.playbackRate }).catch(() => {});
+        }
+        if (el.demoAudio) {
+          el.demoAudio.playbackRate = state.playbackRate;
+        }
       }
       showToast(`倍速已设为 ${state.playbackRate}x`);
     });
@@ -1389,6 +1564,10 @@
     el.videoPlayer.addEventListener("timeupdate", handleVideoTimeUpdate);
     el.videoPlayer.addEventListener("ended", pausePlayback);
     el.videoPlayer.addEventListener("click", togglePlayback);
+    el.videoPlayer.addEventListener("error", () => {
+      pausePlayback();
+      showToast("该视频格式或音轨编码暂不被当前设备支持，建议使用 H.264 + AAC 的 MP4");
+    });
 
     if (el.demoAudio) {
       el.demoAudio.addEventListener("loadedmetadata", () => {
