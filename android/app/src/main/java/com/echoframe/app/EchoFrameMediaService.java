@@ -100,6 +100,7 @@ public class EchoFrameMediaService extends Service {
     private static boolean mirrorPlaying = false;
     private static long mirrorPosMs = 0L;
     private static long mirrorPosElapsedMs = 0L;
+    private static long courseDurationMs = 0L;
     private static float currentRate = 1.0f;
     private static boolean inBackgroundHandoff = false;
 
@@ -109,6 +110,7 @@ public class EchoFrameMediaService extends Service {
     private static boolean mediaPrepared = false;
     private static boolean isMuted = false;
     private static float appliedRate = 1.0f;
+    private static long pendingSeekTargetMs = -1L;
     private static volatile String lastMediaError = "";
     private static boolean resumeOnFocusGain = false;
 
@@ -118,6 +120,7 @@ public class EchoFrameMediaService extends Service {
     private Bitmap appIconBitmap;
     private boolean isForegroundActive = false;
     private boolean noisyReceiverRegistered = false;
+    private long lastPeriodicRefreshMs = 0L;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private final Runnable tickerRunnable = new Runnable() {
@@ -131,7 +134,7 @@ public class EchoFrameMediaService extends Service {
             synchronized (LOCK) {
                 if (mediaPlayer != null && mediaPrepared && mediaPlayer.isPlaying()) {
                     keepTicking = true;
-                    long posMs = mediaPlayer.getCurrentPosition();
+                    long posMs = readStableMediaPosLocked();
                     prevCue = currentCueIndex;
 
                     if (loopCue && cues.length > 0 && prevCue >= 0 && prevCue < cues.length) {
@@ -139,6 +142,7 @@ public class EchoFrameMediaService extends Service {
                         if (active.endMs > active.startMs + 200 && posMs >= active.endMs - 40) {
                             seekMediaPlayerLocked((int) active.startMs);
                             posMs = active.startMs;
+                            needRefresh = true;
                         }
                     }
 
@@ -152,7 +156,12 @@ public class EchoFrameMediaService extends Service {
                 }
             }
 
+            long nowElapsed = SystemClock.elapsedRealtime();
+            if (keepTicking && !needRefresh && nowElapsed - lastPeriodicRefreshMs > 3000L) {
+                needRefresh = true;
+            }
             if (needRefresh) {
+                lastPeriodicRefreshMs = nowElapsed;
                 refreshNotificationAndSession();
             }
             if (keepTicking) {
@@ -241,6 +250,7 @@ public class EchoFrameMediaService extends Service {
         String newCourseId,
         String newTitle,
         long positionMs,
+        long durationMs,
         boolean playing,
         float rate,
         boolean loop,
@@ -253,6 +263,7 @@ public class EchoFrameMediaService extends Service {
             if (newCourseId != null) courseId = newCourseId;
             if (newTitle != null && !newTitle.trim().isEmpty()) courseTitle = newTitle.trim();
             if (newCues != null) cues = newCues;
+            if (durationMs > 0L) courseDurationMs = durationMs;
             loopCue = loop;
             useNativeAudio = nativeMode;
             if (localMediaPath != null) cachedMediaPath = localMediaPath;
@@ -279,12 +290,17 @@ public class EchoFrameMediaService extends Service {
         }
     }
 
-    public static void updateHeartbeat(long positionMs, boolean playing, float rate, int cueIndex) {
+    public static void updateHeartbeat(long positionMs, long durationMs, boolean playing, float rate, int cueIndex) {
         boolean cueChanged = false;
         boolean playingChanged = false;
+        boolean durationChanged = false;
         synchronized (LOCK) {
             if (inBackgroundHandoff) return;
             playingChanged = (mirrorPlaying != playing);
+            if (durationMs > 0L && Math.abs(durationMs - courseDurationMs) > 500L) {
+                courseDurationMs = durationMs;
+                durationChanged = true;
+            }
             mirrorPlaying = playing;
             mirrorPosMs = Math.max(0L, positionMs);
             mirrorPosElapsedMs = SystemClock.elapsedRealtime();
@@ -296,7 +312,7 @@ public class EchoFrameMediaService extends Service {
             }
         }
         EchoFrameMediaService svc = instance;
-        if (svc != null && (cueChanged || playingChanged)) {
+        if (svc != null && (cueChanged || playingChanged || durationChanged)) {
             svc.refreshNotificationAndSession();
         }
     }
@@ -324,6 +340,9 @@ public class EchoFrameMediaService extends Service {
                     handoffPath = cachedMediaPath;
                     long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - mirrorPosElapsedMs);
                     targetMs = mirrorPosMs + Math.round(elapsed * currentRate);
+                    if (courseDurationMs > 0L && targetMs > courseDurationMs) {
+                        targetMs = Math.max(0L, courseDurationMs - 200L);
+                    }
                     rate = currentRate;
                     inBackgroundHandoff = true;
                 }
@@ -374,7 +393,7 @@ public class EchoFrameMediaService extends Service {
                 shouldEmitSync = true;
                 if (mediaPlayer != null && mediaPrepared) {
                     playing = mediaPlayer.isPlaying();
-                    posMs = mediaPlayer.getCurrentPosition();
+                    posMs = readStableMediaPosLocked();
                     try {
                         if (playing) {
                             mediaPlayer.pause();
@@ -386,6 +405,7 @@ public class EchoFrameMediaService extends Service {
                     playing = false;
                     posMs = mirrorPosMs;
                 }
+                pendingSeekTargetMs = -1L;
                 inBackgroundHandoff = false;
                 mirrorPlaying = playing;
                 mirrorPosMs = posMs;
@@ -395,7 +415,7 @@ public class EchoFrameMediaService extends Service {
             } else if (useNativeAudio && mediaPlayer != null && mediaPrepared) {
                 shouldEmitSync = true;
                 playing = mediaPlayer.isPlaying();
-                posMs = mediaPlayer.getCurrentPosition();
+                posMs = readStableMediaPosLocked();
                 cueIdx = findCueIndexLocked(posMs);
                 currentCueIndex = cueIdx;
                 mirrorPlaying = playing;
@@ -643,7 +663,9 @@ public class EchoFrameMediaService extends Service {
 
             @Override
             public void onSeekTo(long pos) {
-                // Strictly disabled: lock screen only permits Previous Sentence / Next Sentence / Play / Pause
+                // Strictly disabled: lock screen shows playback progress read-only and never allows seeking.
+                // Immediately republish real PlaybackState so any OEM lock-screen bar snaps back.
+                refreshNotificationAndSession();
             }
         });
         mediaSession.setActive(true);
@@ -665,15 +687,16 @@ public class EchoFrameMediaService extends Service {
                 requestMediaAudioFocus();
                 mediaPlayer.setVolume(1.0f, 1.0f);
                 int dur = Math.max(0, mediaPlayer.getDuration());
+                if (dur > 0) courseDurationMs = dur;
                 int target = dur > 0 ? Math.max(0, Math.min(dur, (int) positionMs)) : Math.max(0, (int) positionMs);
                 seekMediaPlayerLocked(target);
                 mediaPlayer.start();
                 applyRateLocked(rate);
                 inBackgroundHandoff = true;
                 mirrorPlaying = true;
-                mirrorPosMs = mediaPlayer.getCurrentPosition();
+                mirrorPosMs = target;
                 mirrorPosElapsedMs = SystemClock.elapsedRealtime();
-                currentCueIndex = findCueIndexLocked(mirrorPosMs);
+                currentCueIndex = findCueIndexLocked(target);
             } catch (Throwable e) {
                 lastMediaError = String.valueOf(e.getMessage());
                 inBackgroundHandoff = false;
@@ -700,7 +723,7 @@ public class EchoFrameMediaService extends Service {
                 }
                 applyRateLocked(currentRate);
                 mirrorPlaying = true;
-                posMs = mediaPlayer.getCurrentPosition();
+                posMs = readStableMediaPosLocked();
                 mirrorPosMs = posMs;
                 mirrorPosElapsedMs = SystemClock.elapsedRealtime();
                 cueIdx = findCueIndexLocked(posMs);
@@ -715,16 +738,17 @@ public class EchoFrameMediaService extends Service {
                         requestMediaAudioFocus();
                         mediaPlayer.setVolume(1.0f, 1.0f);
                         int dur = Math.max(0, mediaPlayer.getDuration());
+                        if (dur > 0) courseDurationMs = dur;
                         int target = dur > 0 ? Math.max(0, Math.min(dur, (int) mirrorPosMs)) : Math.max(0, (int) mirrorPosMs);
                         seekMediaPlayerLocked(target);
                         mediaPlayer.start();
                         applyRateLocked(currentRate);
                         inBackgroundHandoff = true;
                         mirrorPlaying = true;
-                        posMs = mediaPlayer.getCurrentPosition();
-                        mirrorPosMs = posMs;
+                        posMs = target;
+                        mirrorPosMs = target;
                         mirrorPosElapsedMs = SystemClock.elapsedRealtime();
-                        cueIdx = findCueIndexLocked(posMs);
+                        cueIdx = findCueIndexLocked(target);
                         currentCueIndex = cueIdx;
                         handledNatively = true;
                     } catch (Throwable e) {
@@ -760,7 +784,7 @@ public class EchoFrameMediaService extends Service {
                 } catch (Exception ignored) {
                     // Ignore pause error
                 }
-                posMs = mediaPlayer.getCurrentPosition();
+                posMs = readStableMediaPosLocked();
                 mirrorPosMs = posMs;
                 mirrorPosElapsedMs = SystemClock.elapsedRealtime();
                 cueIdx = findCueIndexLocked(posMs);
@@ -795,7 +819,7 @@ public class EchoFrameMediaService extends Service {
         synchronized (LOCK) {
             long curPos;
             if (mediaPlayer != null && mediaPrepared && (useNativeAudio || inBackgroundHandoff)) {
-                curPos = mediaPlayer.getCurrentPosition();
+                curPos = readStableMediaPosLocked();
             } else if (mirrorPlaying) {
                 curPos = mirrorPosMs + Math.round(Math.max(0L, SystemClock.elapsedRealtime() - mirrorPosElapsedMs) * currentRate);
             } else {
@@ -818,6 +842,7 @@ public class EchoFrameMediaService extends Service {
             // If playing natively OR screen is locked on a cached user course, seek & play natively right away
             if (mediaPlayer != null && mediaPrepared && (useNativeAudio || inBackgroundHandoff)) {
                 int dur = Math.max(0, mediaPlayer.getDuration());
+                if (dur > 0) courseDurationMs = dur;
                 int clamped = dur > 0 ? Math.max(0, Math.min(dur, (int) targetMs)) : (int) targetMs;
                 seekMediaPlayerLocked(clamped);
                 requestMediaAudioFocus();
@@ -836,6 +861,7 @@ public class EchoFrameMediaService extends Service {
                         requestMediaAudioFocus();
                         mediaPlayer.setVolume(1.0f, 1.0f);
                         int dur = Math.max(0, mediaPlayer.getDuration());
+                        if (dur > 0) courseDurationMs = dur;
                         int clamped = dur > 0 ? Math.max(0, Math.min(dur, (int) targetMs)) : (int) targetMs;
                         seekMediaPlayerLocked(clamped);
                         mediaPlayer.start();
@@ -873,13 +899,23 @@ public class EchoFrameMediaService extends Service {
             final String subtitleText;
             final String albumText;
             final float rate;
+            final long posMs;
+            final long durMs;
 
             synchronized (LOCK) {
                 if (mediaPlayer != null && mediaPrepared && (useNativeAudio || inBackgroundHandoff)) {
                     playing = mediaPlayer.isPlaying();
+                    int mpDur = mediaPlayer.getDuration();
+                    if (mpDur > 0) courseDurationMs = mpDur;
+                    posMs = readStableMediaPosLocked();
                 } else {
                     playing = mirrorPlaying;
+                    long elapsed = playing ? Math.max(0L, SystemClock.elapsedRealtime() - mirrorPosElapsedMs) : 0L;
+                    posMs = Math.max(0L, mirrorPosMs + Math.round(elapsed * currentRate));
                 }
+                durMs = courseDurationMs > 0L
+                    ? courseDurationMs
+                    : (cues.length > 0 ? cues[cues.length - 1].endMs : 0L);
                 rate = currentRate;
                 albumText = courseTitle;
 
@@ -894,11 +930,17 @@ public class EchoFrameMediaService extends Service {
                 }
             }
 
-            // Omit METADATA_KEY_DURATION so Android 13-15 / HyperOS lock-screen widget does not expose scrubbing
+            long clampedPosMs = durMs > 0L ? Math.max(0L, Math.min(durMs, posMs)) : Math.max(0L, posMs);
+
+            // Include METADATA_KEY_DURATION + real posMs so lock screen displays live playback progress,
+            // while omitting PlaybackState.ACTION_SEEK_TO so the progress bar is strictly read-only (non-draggable).
             MediaMetadata.Builder metaBuilder = new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, titleText)
                 .putString(MediaMetadata.METADATA_KEY_ARTIST, subtitleText)
                 .putString(MediaMetadata.METADATA_KEY_ALBUM, albumText);
+            if (durMs > 0L) {
+                metaBuilder.putLong(MediaMetadata.METADATA_KEY_DURATION, durMs);
+            }
             if (appIconBitmap != null) {
                 metaBuilder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, appIconBitmap);
             }
@@ -908,7 +950,7 @@ public class EchoFrameMediaService extends Service {
                 .setActions(LOCK_SCREEN_ACTIONS)
                 .setState(
                     playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                    PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                    clampedPosMs,
                     playing ? rate : 0.0f
                 )
                 .build();
@@ -1223,19 +1265,55 @@ public class EchoFrameMediaService extends Service {
                 l.onMediaCommand("pause", dur, cueIdx, false);
             }
         });
+        mp.setOnSeekCompleteListener(player -> {
+            synchronized (LOCK) {
+                pendingSeekTargetMs = -1L;
+                if (mediaPrepared) {
+                    long settled = Math.max(0L, player.getCurrentPosition());
+                    mirrorPosMs = settled;
+                    mirrorPosElapsedMs = SystemClock.elapsedRealtime();
+                    currentCueIndex = findCueIndexLocked(settled);
+                }
+            }
+            EchoFrameMediaService svc = instance;
+            if (svc != null) {
+                svc.refreshNotificationAndSession();
+            }
+        });
         mp.setDataSource(absolutePath);
         mp.prepare();
 
+        int dur = mp.getDuration();
+        if (dur > 0) {
+            courseDurationMs = dur;
+        }
         float vol = isMuted ? 0.0f : 1.0f;
         mp.setVolume(vol, vol);
         mediaPlayer = mp;
         loadedSourceKey = sourceKey;
         mediaPrepared = true;
         appliedRate = 1.0f;
+        pendingSeekTargetMs = -1L;
+    }
+
+    private static long readStableMediaPosLocked() {
+        if (mediaPlayer == null || !mediaPrepared) {
+            return Math.max(0L, mirrorPosMs);
+        }
+        long raw = Math.max(0L, mediaPlayer.getCurrentPosition());
+        if (pendingSeekTargetMs >= 0L) {
+            if (Math.abs(raw - pendingSeekTargetMs) <= 1500L) {
+                pendingSeekTargetMs = -1L;
+                return raw;
+            }
+            return pendingSeekTargetMs;
+        }
+        return raw;
     }
 
     private static void seekMediaPlayerLocked(int targetMs) {
         if (mediaPlayer == null || !mediaPrepared) return;
+        pendingSeekTargetMs = Math.max(0L, targetMs);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 mediaPlayer.seekTo(targetMs, MediaPlayer.SEEK_CLOSEST);
@@ -1243,7 +1321,7 @@ public class EchoFrameMediaService extends Service {
                 mediaPlayer.seekTo(targetMs);
             }
         } catch (Exception ignored) {
-            // Ignore seek error
+            pendingSeekTargetMs = -1L;
         }
     }
 

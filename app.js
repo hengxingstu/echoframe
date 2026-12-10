@@ -186,6 +186,23 @@
     }
   }
 
+  function getLiveMediaPositionSec() {
+    if (state.pendingResumeTime !== null && state.pendingResumeTime > 0.4) {
+      return state.pendingResumeTime;
+    }
+    if (
+      !state.isDemo &&
+      state.objectUrl &&
+      el.videoPlayer &&
+      el.videoPlayer.readyState >= 1 &&
+      Number.isFinite(el.videoPlayer.currentTime) &&
+      (state.isPlaying || el.videoPlayer.currentTime > 0.05)
+    ) {
+      return el.videoPlayer.currentTime;
+    }
+    return state.currentTime || 0;
+  }
+
   function syncNativeMediaSession({ includeCues = false } = {}) {
     syncDesktopBrowserMediaSession();
     const nativeAudio = getNativeAndroidAudio();
@@ -198,10 +215,20 @@
       state.lastMediaSessionCourseKey = courseKey;
     }
 
+    const durSec =
+      !state.isDemo &&
+      state.objectUrl &&
+      el.videoPlayer &&
+      Number.isFinite(el.videoPlayer.duration) &&
+      el.videoPlayer.duration > 0
+        ? el.videoPlayer.duration
+        : (state.duration || 0);
+
     const payload = {
       courseId: cid,
       title: state.title || "EchoFrame 回声帧",
-      positionMs: Math.round((state.currentTime || 0) * 1000),
+      positionMs: Math.round(getLiveMediaPositionSec() * 1000),
+      durationMs: Math.round(durSec * 1000),
       playing: Boolean(state.isPlaying),
       rate: state.playbackRate || 1,
       loopCue: Boolean(state.loopCue),
@@ -223,12 +250,23 @@
     if (!nativeAudio || typeof nativeAudio.syncPlaybackHeartbeat !== "function") return;
     const now = performance.now();
     const cueChanged = state.activeCueIndex !== state.lastHeartbeatCue;
-    if (!force && !cueChanged && now - state.lastHeartbeatTs < 700) return;
+    if (!force && !cueChanged && now - state.lastHeartbeatTs < 500) return;
     state.lastHeartbeatTs = now;
     state.lastHeartbeatCue = state.activeCueIndex;
+
+    const durSec =
+      !state.isDemo &&
+      state.objectUrl &&
+      el.videoPlayer &&
+      Number.isFinite(el.videoPlayer.duration) &&
+      el.videoPlayer.duration > 0
+        ? el.videoPlayer.duration
+        : (state.duration || 0);
+
     nativeAudio
       .syncPlaybackHeartbeat({
-        positionMs: Math.round((state.currentTime || 0) * 1000),
+        positionMs: Math.round(getLiveMediaPositionSec() * 1000),
+        durationMs: Math.round(durSec * 1000),
         playing: Boolean(state.isPlaying),
         rate: state.playbackRate || 1,
         cueIndex: state.activeCueIndex
@@ -3138,6 +3176,7 @@ Jensen Huang: People distill my products every single day.
         syncUiToTime(state.currentTime || 0, false);
       }
       persistActiveCourseProgress(true);
+      syncNativeMediaSession();
     });
     el.videoPlayer.addEventListener("loadeddata", () => {
       if (state.pendingResumeTime !== null && state.pendingResumeTime > 0.4) {

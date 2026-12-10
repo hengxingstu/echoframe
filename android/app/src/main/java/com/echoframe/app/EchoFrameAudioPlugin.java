@@ -175,13 +175,30 @@ public class EchoFrameAudioPlugin extends Plugin {
         return new File(dir, safe + (temp ? ".media.tmp" : ".media"));
     }
 
+    private long getSafeLong(PluginCall call, String key, long defaultValue) {
+        JSObject data = call.getData();
+        if (data == null || !data.has(key) || data.isNull(key)) {
+            return defaultValue;
+        }
+        Object val = data.opt(key);
+        if (val instanceof Number) {
+            return Math.round(((Number) val).doubleValue());
+        }
+        try {
+            return Long.parseLong(String.valueOf(val));
+        } catch (Throwable ignored) {
+            return defaultValue;
+        }
+    }
+
     // ---- Lock-Screen MediaSession & Background Handoff API ----
 
     @PluginMethod
     public void updateMediaSession(PluginCall call) {
         String courseId = call.getString("courseId", "");
         String title = call.getString("title", "EchoFrame 回声帧");
-        long positionMs = call.getLong("positionMs", 0L);
+        long positionMs = getSafeLong(call, "positionMs", 0L);
+        long durationMs = getSafeLong(call, "durationMs", 0L);
         boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", false));
         float rate = call.getFloat("rate", currentRate);
         boolean loopCue = Boolean.TRUE.equals(call.getBoolean("loopCue", false));
@@ -216,6 +233,7 @@ public class EchoFrameAudioPlugin extends Plugin {
             courseId,
             title,
             positionMs,
+            durationMs,
             playing,
             rate,
             loopCue,
@@ -228,12 +246,13 @@ public class EchoFrameAudioPlugin extends Plugin {
 
     @PluginMethod
     public void syncPlaybackHeartbeat(PluginCall call) {
-        long positionMs = call.getLong("positionMs", 0L);
+        long positionMs = getSafeLong(call, "positionMs", 0L);
+        long durationMs = getSafeLong(call, "durationMs", 0L);
         boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", false));
         float rate = call.getFloat("rate", currentRate);
         int cueIndex = call.getInt("cueIndex", -1);
         currentRate = rate;
-        EchoFrameMediaService.updateHeartbeat(positionMs, playing, rate, cueIndex);
+        EchoFrameMediaService.updateHeartbeat(positionMs, durationMs, playing, rate, cueIndex);
         call.resolve();
     }
 
