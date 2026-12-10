@@ -11,6 +11,9 @@
   const STORAGE_SAVED_KEY = "echoframe_saved_words_v1";
   const STORAGE_NOTES_KEY = "echoframe_custom_notes_v1";
   const STORAGE_THEME_KEY = "echoframe_theme_v1";
+  const STORAGE_COURSES_KEY = "echoframe_courses_meta_v1";
+  const BUILTIN_COURSE_ID = "builtin_jensen";
+  const MAX_SAVED_COURSES = 20;
 
   // Application State
   const state = {
@@ -40,6 +43,10 @@
     vocabQuery: "",
     savedWords: loadJsonSet(STORAGE_SAVED_KEY),
     customNotes: loadJsonObj(STORAGE_NOTES_KEY),
+    courses: loadJsonArray(STORAGE_COURSES_KEY),
+    activeCourseId: null,
+    sessionVideoBlobs: new Map(),
+    pendingResumeTime: null,
     objectUrl: null,
     videoBlobUrl: null,
     videoBlobPromise: null,
@@ -87,6 +94,15 @@
   // DOM References
   const el = {
     sourcePill: document.getElementById("sourcePill"),
+    openCoursesBtn: document.getElementById("openCoursesBtn"),
+    coursesCountBadge: document.getElementById("coursesCountBadge"),
+    recentCoursesBar: document.getElementById("recentCoursesBar"),
+    recentCoursesStrip: document.getElementById("recentCoursesStrip"),
+    coursesModal: document.getElementById("coursesModal"),
+    closeCoursesBtn: document.getElementById("closeCoursesBtn"),
+    coursesModalList: document.getElementById("coursesModalList"),
+    coursesRestoreBuiltinBtn: document.getElementById("coursesRestoreBuiltinBtn"),
+    coursesImportNewBtn: document.getElementById("coursesImportNewBtn"),
     videoStage: document.getElementById("videoStage"),
     videoPlayer: document.getElementById("videoPlayer"),
     demoAudio: document.getElementById("demoAudio"),
@@ -223,6 +239,532 @@ Jensen Huang: People distill my products every single day.
       return raw ? JSON.parse(raw) : {};
     } catch {
       return {};
+    }
+  }
+
+  function loadJsonArray(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  // IndexedDB store for persisting imported video Blobs across app restarts (Android & Web)
+  const CourseVideoDB = (() => {
+    const DB_NAME = "echoframe_courses_v1";
+    const STORE_NAME = "videos";
+    let dbPromise = null;
+
+    function openDb() {
+      if (dbPromise) return dbPromise;
+      if (typeof indexedDB === "undefined") return Promise.resolve(null);
+      dbPromise = new Promise((resolve) => {
+        try {
+          const req = indexedDB.open(DB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
+              db.createObjectStore(STORE_NAME);
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+      return dbPromise;
+    }
+
+    async function save(id, blob) {
+      if (!id || !blob) return false;
+      const db = await openDb();
+      if (!db) return false;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE_NAME, "readwrite");
+          tx.objectStore(STORE_NAME).put(blob, id);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
+        } catch {
+          resolve(false);
+        }
+      });
+    }
+
+    async function load(id) {
+      if (!id) return null;
+      const db = await openDb();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE_NAME, "readonly");
+          const req = tx.objectStore(STORE_NAME).get(id);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+
+    async function remove(id) {
+      if (!id) return;
+      const db = await openDb();
+      if (!db) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction(STORE_NAME, "readwrite");
+          tx.objectStore(STORE_NAME).delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    }
+
+    return { save, load, remove };
+  })();
+
+  function serializeCuesForStorage(cues) {
+    return (cues || []).map((c) => ({
+      start: c.start,
+      end: c.end,
+      speaker: c.speaker || "",
+      en: c.en || "",
+      zh: c.zh || ""
+    }));
+  }
+
+  function hydrateStoredCues(rawCues) {
+    return (rawCues || []).map((c, idx) => ({
+      id: idx,
+      start: c.start,
+      end: c.end,
+      speaker: c.speaker || "",
+      en: c.en || "",
+      zh: c.zh || "",
+      words: Core.computeWordTimings(c.en || "", c.start, c.end)
+    }));
+  }
+
+  function saveCoursesMeta() {
+    try {
+      localStorage.setItem(STORAGE_COURSES_KEY, JSON.stringify(state.courses));
+    } catch {
+      // If localStorage quota is tight, trim oldest courses and retry once
+      if (state.courses.length > 3) {
+        const dropped = state.courses.splice(state.courses.length - 1, 1);
+        if (dropped[0]) CourseVideoDB.remove(dropped[0].id);
+        try {
+          localStorage.setItem(STORAGE_COURSES_KEY, JSON.stringify(state.courses));
+        } catch {
+          // Ignore quota failure
+        }
+      }
+    }
+  }
+
+  function getCourseProgressPct(course) {
+    const dur = Number(course?.duration) || 0;
+    const cur = Number(course?.currentTime) || 0;
+    if (dur <= 0) return 0;
+    return Math.max(0, Math.min(100, Math.round((cur / dur) * 100)));
+  }
+
+  function registerOrUpdateCourse({
+    id = null,
+    title,
+    sourceType = "idb-blob", // builtin | desktop-path | idb-blob | sub-only
+    desktopVideoPath = null,
+    videoBlob = null,
+    cues = [],
+    duration = 60,
+    hasBurnedInSubs = false,
+    currentTime = 0,
+    playbackRate = state.playbackRate,
+    subMode = state.subMode
+  }) {
+    const now = Date.now();
+    let courseId = id;
+    if (!courseId && sourceType === "desktop-path" && desktopVideoPath) {
+      const existing = state.courses.find((c) => c.desktopVideoPath === desktopVideoPath);
+      if (existing) courseId = existing.id;
+    }
+    if (!courseId && title) {
+      const existing = state.courses.find((c) => c.title === title && c.sourceType === sourceType);
+      if (existing) courseId = existing.id;
+    }
+    if (!courseId) {
+      courseId = `course_${now}_${Math.random().toString(36).slice(2, 7)}`;
+    }
+
+    const prevIdx = state.courses.findIndex((c) => c.id === courseId);
+    const prev = prevIdx >= 0 ? state.courses[prevIdx] : null;
+    const record = {
+      id: courseId,
+      title: title || prev?.title || "未命名课程",
+      sourceType,
+      desktopVideoPath: desktopVideoPath ?? prev?.desktopVideoPath ?? null,
+      hasVideo: sourceType === "builtin" || sourceType === "desktop-path" || Boolean(videoBlob) || Boolean(prev?.hasVideo),
+      hasBurnedInSubs: Boolean(hasBurnedInSubs),
+      duration: duration || prev?.duration || 60,
+      currentTime: Number.isFinite(currentTime) ? currentTime : (prev?.currentTime || 0),
+      playbackRate: playbackRate || prev?.playbackRate || 1,
+      subMode: subMode || prev?.subMode || (hasBurnedInSubs ? "none" : "both"),
+      cueCount: cues.length,
+      cues: serializeCuesForStorage(cues),
+      updatedAt: now
+    };
+
+    if (prevIdx >= 0) {
+      state.courses.splice(prevIdx, 1);
+    }
+    state.courses.unshift(record);
+
+    while (state.courses.length > MAX_SAVED_COURSES) {
+      const removed = state.courses.pop();
+      if (removed && removed.id !== BUILTIN_COURSE_ID) {
+        state.sessionVideoBlobs.delete(removed.id);
+        CourseVideoDB.remove(removed.id);
+      }
+    }
+
+    if (videoBlob) {
+      state.sessionVideoBlobs.set(courseId, videoBlob);
+      CourseVideoDB.save(courseId, videoBlob).then((ok) => {
+        if (!ok && state.activeCourseId === courseId) {
+          showToast("视频较大未能写入离线缓存，本次打开期间可正常切换课程", 3600);
+        }
+      });
+    }
+
+    state.activeCourseId = courseId;
+    saveCoursesMeta();
+    renderCoursesUI();
+    return record;
+  }
+
+  function persistActiveCourseProgress(shouldRender = false) {
+    if (!state.activeCourseId) return;
+    const course = state.courses.find((c) => c.id === state.activeCourseId);
+    if (!course) return;
+    course.currentTime = Number((state.currentTime || 0).toFixed(2));
+    if (Number.isFinite(state.duration) && state.duration > 0) {
+      course.duration = Number(state.duration.toFixed(2));
+    }
+    course.playbackRate = state.playbackRate;
+    course.subMode = state.subMode;
+    course.updatedAt = Date.now();
+    saveCoursesMeta();
+    if (shouldRender) {
+      renderCoursesUI();
+    }
+  }
+
+  function applyPendingCourseResume(course) {
+    if (!course) return;
+    if (course.playbackRate && course.playbackRate !== state.playbackRate) {
+      state.playbackRate = course.playbackRate;
+      el.speedSelect.value = String(course.playbackRate);
+      if (!state.isDemo && state.objectUrl) {
+        el.videoPlayer.playbackRate = course.playbackRate;
+      }
+    }
+    if (course.subMode) {
+      setSubtitleMode(course.subMode);
+    }
+    const targetTime = Number(course.currentTime) || 0;
+    const dur = Number(course.duration) || state.duration || 0;
+    const validResume = targetTime > 0.4 && (dur <= 0 || targetTime < dur - 0.5);
+    if (validResume) {
+      state.pendingResumeTime = targetTime;
+      state.currentTime = targetTime;
+      syncUiToTime(targetTime, true);
+      if (el.videoPlayer.readyState >= 1) {
+        try {
+          el.videoPlayer.currentTime = targetTime;
+          state.pendingResumeTime = null;
+        } catch {
+          // Wait for loadedmetadata
+        }
+      }
+    } else {
+      state.pendingResumeTime = null;
+    }
+  }
+
+  async function openCourseById(courseId, { silent = false } = {}) {
+    const course = state.courses.find((c) => c.id === courseId);
+    if (!course) return false;
+
+    if (state.activeCourseId && state.activeCourseId !== courseId) {
+      persistActiveCourseProgress(false);
+    }
+
+    // Move opened course to top of recent list
+    const idx = state.courses.findIndex((c) => c.id === courseId);
+    if (idx > 0) {
+      state.courses.splice(idx, 1);
+      state.courses.unshift(course);
+    }
+    course.updatedAt = Date.now();
+    state.activeCourseId = course.id;
+
+    if (course.sourceType === "builtin") {
+      const sample = Demo.buildBilibiliSampleProject();
+      const cues = course.cues && course.cues.length ? hydrateStoredCues(course.cues) : sample.cues;
+      state.desktopVideoPath = null;
+      loadProject({
+        ...sample,
+        cues
+      });
+      applyPendingCourseResume(course);
+      saveCoursesMeta();
+      renderCoursesUI();
+      if (el.coursesModal) el.coursesModal.classList.add("hidden");
+      if (!silent) {
+        const resumeNote = course.currentTime > 0.4 ? ` · 恢复至 ${Core.formatTime(course.currentTime, true)}` : "";
+        showToast(`已切换课程：${course.title}${resumeNote}`);
+      }
+      return true;
+    }
+
+    if (course.sourceType === "desktop-path" && course.desktopVideoPath && window.echoframeDesktop?.openVideoByPath) {
+      const picked = await window.echoframeDesktop.openVideoByPath(course.desktopVideoPath);
+      if (!picked) {
+        showToast("该本地视频文件已移动或删除，可点右侧 ✕ 移除此课程", 3800);
+        return false;
+      }
+      const cues = course.cues && course.cues.length
+        ? hydrateStoredCues(course.cues)
+        : (picked.primarySub?.text ? Core.parseSubtitles(picked.primarySub.text) : []);
+      state.desktopVideoPath = picked.videoPath;
+      loadProject({
+        title: course.title || picked.title,
+        isDemo: false,
+        duration: course.duration || (cues.length ? cues[cues.length - 1].end : 60),
+        cues,
+        videoObjectUrl: picked.videoUrl,
+        hasBurnedInSubs: course.hasBurnedInSubs
+      });
+      applyPendingCourseResume(course);
+      saveCoursesMeta();
+      renderCoursesUI();
+      if (el.coursesModal) el.coursesModal.classList.add("hidden");
+      if (!silent) {
+        const resumeNote = course.currentTime > 0.4 ? ` · 恢复至 ${Core.formatTime(course.currentTime, true)}` : "";
+        showToast(`已切换课程：${course.title}${resumeNote}`);
+      }
+      return true;
+    }
+
+    const cues = hydrateStoredCues(course.cues);
+    let videoUrl = null;
+    if (course.hasVideo) {
+      let blob = state.sessionVideoBlobs.get(course.id) || null;
+      if (!blob) {
+        blob = await CourseVideoDB.load(course.id);
+        if (blob) state.sessionVideoBlobs.set(course.id, blob);
+      }
+      if (blob) {
+        videoUrl = URL.createObjectURL(blob);
+      } else if (!silent) {
+        showToast("原视频未缓存离线副本，已恢复该课程的字幕与进度（可重新选视频关联）", 4200);
+      }
+    }
+
+    state.desktopVideoPath = null;
+    loadProject({
+      title: course.title,
+      isDemo: !videoUrl,
+      duration: course.duration || (cues.length ? cues[cues.length - 1].end : 60),
+      cues,
+      videoObjectUrl: videoUrl,
+      hasBurnedInSubs: course.hasBurnedInSubs
+    });
+    applyPendingCourseResume(course);
+    saveCoursesMeta();
+    renderCoursesUI();
+    if (el.coursesModal) el.coursesModal.classList.add("hidden");
+    if (!silent) {
+      const resumeNote = course.currentTime > 0.4 ? ` · 恢复至 ${Core.formatTime(course.currentTime, true)}` : "";
+      showToast(`已切换课程：${course.title}${resumeNote}`);
+    }
+    return true;
+  }
+
+  function deleteCourseById(courseId) {
+    const idx = state.courses.findIndex((c) => c.id === courseId);
+    if (idx === -1) return;
+    const [removed] = state.courses.splice(idx, 1);
+    const wasActive = state.activeCourseId === courseId;
+
+    state.sessionVideoBlobs.delete(courseId);
+    CourseVideoDB.remove(courseId);
+    saveCoursesMeta();
+
+    if (wasActive) {
+      state.activeCourseId = null;
+      pausePlayback();
+      if (state.courses.length > 0) {
+        openCourseById(state.courses[0].id, { silent: true });
+      } else {
+        // Keep workspace usable by displaying built-in interview without re-adding to deleted list unless user restores it
+        loadProject(Demo.buildBilibiliSampleProject());
+      }
+    }
+
+    renderCoursesUI();
+    showToast(`已删除课程：${removed.title}`);
+  }
+
+  function getCourseSourceLabel(course) {
+    if (course.sourceType === "builtin") return "内置实例";
+    if (course.sourceType === "desktop-path") return "本地视频";
+    if (course.hasVideo) return "本地缓存";
+    return "纯字幕";
+  }
+
+  function renderCoursesUI() {
+    const count = state.courses.length;
+    if (el.coursesCountBadge) {
+      el.coursesCountBadge.textContent = String(count);
+    }
+
+    // 1. Render quick horizontal strip below header
+    if (el.recentCoursesBar && el.recentCoursesStrip) {
+      el.recentCoursesBar.classList.toggle("hidden", count === 0);
+      el.recentCoursesStrip.innerHTML = "";
+      state.courses.forEach((course) => {
+        const isActive = course.id === state.activeCourseId;
+        const pct = getCourseProgressPct(course);
+
+        const chip = document.createElement("div");
+        chip.className = `course-chip${isActive ? " active" : ""}`;
+        chip.title = `${course.title} · ${Core.formatTime(course.currentTime || 0)} / ${Core.formatTime(course.duration || 0)} (${pct}%)`;
+        chip.addEventListener("click", () => {
+          if (course.id !== state.activeCourseId) {
+            openCourseById(course.id);
+          }
+        });
+
+        const main = document.createElement("div");
+        main.className = "course-chip-main";
+
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "course-chip-title";
+        titleSpan.textContent = course.title;
+
+        const pctSpan = document.createElement("span");
+        pctSpan.className = "course-chip-pct";
+        pctSpan.textContent = course.currentTime > 0.4 ? `${Core.formatTime(course.currentTime)} · ${pct}%` : `${course.cueCount || 0}句`;
+
+        main.appendChild(titleSpan);
+        main.appendChild(pctSpan);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "course-chip-del";
+        delBtn.textContent = "✕";
+        delBtn.title = `删除课程：${course.title}`;
+        delBtn.setAttribute("aria-label", `删除课程 ${course.title}`);
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          deleteCourseById(course.id);
+        });
+
+        const bar = document.createElement("div");
+        bar.className = "course-chip-bar";
+        const fill = document.createElement("div");
+        fill.className = "course-chip-bar-fill";
+        fill.style.width = `${pct}%`;
+        bar.appendChild(fill);
+
+        chip.appendChild(main);
+        chip.appendChild(delBtn);
+        chip.appendChild(bar);
+        el.recentCoursesStrip.appendChild(chip);
+      });
+    }
+
+    // 2. Render full vertical Courses modal list
+    if (el.coursesModalList) {
+      el.coursesModalList.innerHTML = "";
+      if (!count) {
+        el.coursesModalList.innerHTML = `<div class="vocab-empty">还没有保存的课程。导入任意视频或字幕后会自动保存为一个课程并记录播放进度。</div>`;
+        return;
+      }
+
+      state.courses.forEach((course) => {
+        const isActive = course.id === state.activeCourseId;
+        const pct = getCourseProgressPct(course);
+
+        const card = document.createElement("div");
+        card.className = `course-card${isActive ? " active" : ""}`;
+        card.addEventListener("click", () => {
+          openCourseById(course.id);
+        });
+
+        const info = document.createElement("div");
+        info.className = "course-card-info";
+
+        const top = document.createElement("div");
+        top.className = "course-card-top";
+
+        const titleEl = document.createElement("span");
+        titleEl.className = "course-card-title";
+        titleEl.textContent = course.title;
+
+        const sourceTag = document.createElement("span");
+        sourceTag.className = "course-card-tag";
+        sourceTag.textContent = getCourseSourceLabel(course);
+
+        top.appendChild(titleEl);
+        top.appendChild(sourceTag);
+
+        if (isActive) {
+          const activeTag = document.createElement("span");
+          activeTag.className = "course-card-tag is-active-tag";
+          activeTag.textContent = "当前学习";
+          top.appendChild(activeTag);
+        }
+
+        const meta = document.createElement("div");
+        meta.className = "course-card-meta";
+        meta.textContent = `进度 ${Core.formatTime(course.currentTime || 0, true)} / ${Core.formatTime(course.duration || 0, true)} (${pct}%) · ${course.cueCount || 0} 句字幕 · ${course.playbackRate || 1}x`;
+
+        const progress = document.createElement("div");
+        progress.className = "course-card-progress";
+        const progressFill = document.createElement("div");
+        progressFill.className = "course-card-progress-fill";
+        progressFill.style.width = `${pct}%`;
+        progress.appendChild(progressFill);
+
+        info.appendChild(top);
+        info.appendChild(meta);
+        info.appendChild(progress);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "course-card-del";
+        delBtn.textContent = "✕";
+        delBtn.title = `删除课程：${course.title}`;
+        delBtn.setAttribute("aria-label", `删除课程 ${course.title}`);
+        delBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          deleteCourseById(course.id);
+        });
+
+        card.appendChild(info);
+        card.appendChild(delBtn);
+        el.coursesModalList.appendChild(card);
+      });
     }
   }
 
@@ -697,6 +1239,7 @@ Jensen Huang: People distill my products every single day.
       state.rafId = null;
     }
     drawDemoCanvas();
+    persistActiveCourseProgress(true);
   }
 
   function togglePlayback() {
@@ -735,6 +1278,7 @@ Jensen Huang: People distill my products every single day.
     }
 
     syncUiToTime(clamped, true);
+    persistActiveCourseProgress(true);
 
     if (toast) showToast(toast);
 
@@ -1746,6 +2290,17 @@ Jensen Huang: People distill my products every single day.
       ? state.duration
       : (cues.length ? cues[cues.length - 1].end : 60);
 
+    persistActiveCourseProgress(false);
+    if (videoFile) {
+      state.desktopVideoPath = null;
+    }
+
+    const activeCourse = state.courses.find((c) => c.id === state.activeCourseId);
+    const updatingExistingCourse = !videoFile && Boolean(activeCourse);
+    const nextSourceType = videoFile
+      ? "idb-blob"
+      : (updatingExistingCourse ? activeCourse.sourceType : (videoUrl ? "idb-blob" : "sub-only"));
+
     loadProject({
       title,
       isDemo: nextIsDemo,
@@ -1753,12 +2308,28 @@ Jensen Huang: People distill my products every single day.
       cues,
       videoObjectUrl: videoUrl,
       demoAudioUrl: nextDemoAudioUrl,
-      nativeAudioAsset: nextNativeAudioAsset
+      nativeAudioAsset: nextNativeAudioAsset,
+      hasBurnedInSubs: updatingExistingCourse ? Boolean(activeCourse.hasBurnedInSubs) : false
     });
 
+    registerOrUpdateCourse({
+      id: updatingExistingCourse ? activeCourse.id : null,
+      title,
+      sourceType: nextSourceType,
+      desktopVideoPath: updatingExistingCourse ? activeCourse.desktopVideoPath : null,
+      videoBlob: videoFile || null,
+      cues,
+      duration: nextDuration,
+      hasBurnedInSubs: updatingExistingCourse ? Boolean(activeCourse.hasBurnedInSubs) : false,
+      currentTime: updatingExistingCourse ? (activeCourse.currentTime || 0) : 0
+    });
+
+    if (el.videoFileInput) el.videoFileInput.value = "";
+    if (el.subFileInput) el.subFileInput.value = "";
+    if (el.zhSubFileInput) el.zhSubFileInput.value = "";
     if (el.pasteSubTextarea) el.pasteSubTextarea.value = "";
     el.uploadModal.classList.add("hidden");
-    showToast(`已加载：${title}（${cues.length} 句字幕）`);
+    showToast(`已保存为课程并加载：${title}（${cues.length} 句字幕）`);
   }
 
   // Event Binding
@@ -1892,11 +2463,15 @@ Jensen Huang: People distill my products every single day.
           el.demoAudio.playbackRate = state.playbackRate;
         }
       }
+      persistActiveCourseProgress(true);
       showToast(`倍速已设为 ${state.playbackRate}x`);
     });
 
     el.subModeGroup.querySelectorAll("button").forEach((btn) => {
-      btn.addEventListener("click", () => setSubtitleMode(btn.dataset.subMode));
+      btn.addEventListener("click", () => {
+        setSubtitleMode(btn.dataset.subMode);
+        persistActiveCourseProgress(false);
+      });
     });
 
     el.maskToggleBtn.addEventListener("click", () => toggleMaskBar());
@@ -1917,8 +2492,21 @@ Jensen Huang: People distill my products every single day.
       if (Number.isFinite(el.videoPlayer.duration) && el.videoPlayer.duration > 0) {
         state.duration = el.videoPlayer.duration;
         renderTimelineMarkers();
-        syncUiToTime(0, false);
       }
+      if (state.pendingResumeTime !== null && state.pendingResumeTime > 0.4) {
+        const resumeAt = Math.min(state.pendingResumeTime, Math.max(0, state.duration - 0.5));
+        state.pendingResumeTime = null;
+        try {
+          el.videoPlayer.currentTime = resumeAt;
+        } catch {
+          // Ignore seek error
+        }
+        state.currentTime = resumeAt;
+        syncUiToTime(resumeAt, true);
+      } else {
+        syncUiToTime(state.currentTime || 0, false);
+      }
+      persistActiveCourseProgress(true);
     });
     el.videoPlayer.addEventListener("timeupdate", handleVideoTimeUpdate);
     el.videoPlayer.addEventListener("ended", pausePlayback);
@@ -1969,11 +2557,57 @@ Jensen Huang: People distill my products every single day.
 
     el.exportVocabBtn.addEventListener("click", exportVocabCsv);
 
-    // Modals
+    // Modals (Upload & Courses)
     el.openUploadBtn.addEventListener("click", () => el.uploadModal.classList.remove("hidden"));
     el.closeUploadBtn.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
     el.cancelUploadBtn.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
     el.applyUploadBtn.addEventListener("click", applyLocalUploads);
+
+    const restoreBuiltinCourse = () => {
+      persistActiveCourseProgress(false);
+      state.desktopVideoPath = null;
+      if (window.echoframeDesktop?.clearLastSession) {
+        window.echoframeDesktop.clearLastSession();
+      }
+      const existing = state.courses.find((c) => c.id === BUILTIN_COURSE_ID);
+      if (existing) {
+        openCourseById(BUILTIN_COURSE_ID);
+      } else {
+        const sample = Demo.buildBilibiliSampleProject();
+        loadProject(sample);
+        registerOrUpdateCourse({
+          id: BUILTIN_COURSE_ID,
+          title: sample.title,
+          sourceType: "builtin",
+          cues: sample.cues,
+          duration: sample.duration,
+          hasBurnedInSubs: sample.hasBurnedInSubs,
+          currentTime: 0
+        });
+        showToast("已恢复黄仁勋访谈实例");
+      }
+      el.uploadModal.classList.add("hidden");
+      if (el.coursesModal) el.coursesModal.classList.add("hidden");
+    };
+
+    if (el.openCoursesBtn && el.coursesModal) {
+      el.openCoursesBtn.addEventListener("click", () => {
+        persistActiveCourseProgress(true);
+        el.coursesModal.classList.remove("hidden");
+      });
+    }
+    if (el.closeCoursesBtn && el.coursesModal) {
+      el.closeCoursesBtn.addEventListener("click", () => el.coursesModal.classList.add("hidden"));
+    }
+    if (el.coursesRestoreBuiltinBtn) {
+      el.coursesRestoreBuiltinBtn.addEventListener("click", restoreBuiltinCourse);
+    }
+    if (el.coursesImportNewBtn && el.coursesModal) {
+      el.coursesImportNewBtn.addEventListener("click", () => {
+        el.coursesModal.classList.add("hidden");
+        el.uploadModal.classList.remove("hidden");
+      });
+    }
 
     // AI Subtitle Prompt Previews & 1-Click Copy
     if (el.aiPromptPreviewA) el.aiPromptPreviewA.textContent = AI_SUBTITLE_PROMPTS.A;
@@ -1996,15 +2630,7 @@ Jensen Huang: People distill my products every single day.
     el.uploadModal.querySelectorAll("[data-copy-prompt]").forEach((btn) => {
       btn.addEventListener("click", () => handleCopyPrompt(btn.dataset.copyPrompt));
     });
-    el.resetDemoBtn.addEventListener("click", () => {
-      state.desktopVideoPath = null;
-      if (window.echoframeDesktop?.clearLastSession) {
-        window.echoframeDesktop.clearLastSession();
-      }
-      loadProject(Demo.buildDemoProject());
-      el.uploadModal.classList.add("hidden");
-      showToast("已恢复内置英语访谈示例");
-    });
+    el.resetDemoBtn.addEventListener("click", restoreBuiltinCourse);
 
     function getMaskRectPercentages() {
       const stageRect = el.videoStage.getBoundingClientRect();
@@ -2044,6 +2670,7 @@ Jensen Huang: People distill my products every single day.
 
     function applyDesktopVideoPayload(picked, { isAutoResume = false } = {}) {
       if (!picked) return;
+      persistActiveCourseProgress(false);
       state.desktopVideoPath = picked.videoPath || null;
 
       let cues = [];
@@ -2054,10 +2681,11 @@ Jensen Huang: People distill my products every single day.
         }
       }
 
+      const nextDuration = cues.length ? cues[cues.length - 1].end : 60;
       loadProject({
         title: picked.title,
         isDemo: false,
-        duration: cues.length ? cues[cues.length - 1].end : 60,
+        duration: nextDuration,
         cues,
         videoObjectUrl: picked.videoUrl,
         hasBurnedInSubs: !cues.length
@@ -2087,24 +2715,31 @@ Jensen Huang: People distill my products every single day.
           if (saved.maskRect) applyMaskRectPercentages(saved.maskRect);
         }
         if (saved.time > 0.5) {
-          const resumeAt = saved.time;
-          el.videoPlayer.addEventListener(
-            "loadedmetadata",
-            () => {
-              seekTo(resumeAt, { autoplay: false });
-            },
-            { once: true }
-          );
+          state.pendingResumeTime = saved.time;
+          state.currentTime = saved.time;
+          syncUiToTime(saved.time, true);
         }
       }
+
+      registerOrUpdateCourse({
+        title: picked.title,
+        sourceType: "desktop-path",
+        desktopVideoPath: picked.videoPath,
+        cues,
+        duration: nextDuration,
+        hasBurnedInSubs: !cues.length,
+        currentTime: saved?.time || 0,
+        playbackRate: saved?.rate || state.playbackRate,
+        subMode: saved?.subMode || state.subMode
+      });
 
       if (isAutoResume) {
         showToast(`已自动恢复上次学习：${picked.title}`);
       } else {
         showToast(
           cues.length
-            ? `已打开 ${picked.title}，并自动匹配 ${cues.length} 句字幕`
-            : `已打开 ${picked.title}（同目录未找到同名字幕，可按 Ctrl+Shift+O 导入）`
+            ? `已保存为课程：${picked.title}（自动匹配 ${cues.length} 句字幕）`
+            : `已保存为课程：${picked.title}（可按 Ctrl+Shift+O 导入字幕）`
         );
       }
     }
@@ -2124,15 +2759,27 @@ Jensen Huang: People distill my products every single day.
         const sub = await window.echoframeDesktop.openSubtitleFile();
         if (!sub?.text) return;
         const cues = Core.parseSubtitles(sub.text);
+        const activeCourse = state.courses.find((c) => c.id === state.activeCourseId);
+        const nextDuration = state.duration || (cues.length ? cues[cues.length - 1].end : 60);
         loadProject({
           title: state.title || sub.name,
           isDemo: state.isDemo,
-          duration: state.duration || (cues.length ? cues[cues.length - 1].end : 60),
+          duration: nextDuration,
           cues,
           videoObjectUrl: state.objectUrl,
           hasBurnedInSubs: false
         });
-        showToast(`已加载外挂字幕：${sub.name}（${cues.length} 句）`);
+        registerOrUpdateCourse({
+          id: activeCourse ? activeCourse.id : null,
+          title: state.title || sub.name,
+          sourceType: activeCourse ? activeCourse.sourceType : (state.desktopVideoPath ? "desktop-path" : "sub-only"),
+          desktopVideoPath: activeCourse ? activeCourse.desktopVideoPath : state.desktopVideoPath,
+          cues,
+          duration: nextDuration,
+          hasBurnedInSubs: false,
+          currentTime: state.currentTime
+        });
+        showToast(`已更新课程字幕：${sub.name}（${cues.length} 句）`);
       };
 
       desktopOpenBtn.addEventListener("click", triggerDesktopOpenVideo);
@@ -2144,20 +2791,30 @@ Jensen Huang: People distill my products every single day.
         if (picked) applyDesktopVideoPayload(picked);
         else showToast("该本地视频文件已移动或删除");
       });
-      window.echoframeDesktop.onMenuAction("menu:reset-demo", () => {
-        state.desktopVideoPath = null;
-        window.echoframeDesktop.clearLastSession();
-        loadProject(Demo.buildDemoProject());
-        showToast("已恢复内置英语访谈示例");
-      });
+      window.echoframeDesktop.onMenuAction("menu:reset-demo", restoreBuiltinCourse);
 
-      // Save progress periodically & before window close
+      // Save Electron session progress periodically & before window close
       setInterval(() => {
         if (state.isPlaying && state.desktopVideoPath) saveDesktopSessionProgress();
       }, 2500);
       el.videoPlayer.addEventListener("pause", saveDesktopSessionProgress);
       window.addEventListener("beforeunload", saveDesktopSessionProgress);
     }
+
+    // Universal saved-course progress auto-save (Android Capacitor + Desktop + Web)
+    setInterval(() => {
+      if (state.isPlaying && state.activeCourseId) {
+        persistActiveCourseProgress(true);
+      }
+    }, 1800);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        persistActiveCourseProgress(false);
+      }
+    });
+    window.addEventListener("beforeunload", () => {
+      persistActiveCourseProgress(false);
+    });
 
     // Drag & drop local video / subtitle files directly onto the window
     window.addEventListener("dragover", (e) => {
@@ -2183,6 +2840,7 @@ Jensen Huang: People distill my products every single day.
         }
       }
 
+      persistActiveCourseProgress(false);
       let cues = state.cues;
       if (subFiles.length) {
         cues = Core.parseSubtitles(await subFiles[0].text());
@@ -2191,22 +2849,39 @@ Jensen Huang: People distill my products every single day.
         }
       }
       const nextUrl = videoFile ? URL.createObjectURL(videoFile) : state.objectUrl;
-      const nextTitle = videoFile ? videoFile.name : subFiles[0].name;
+      const nextTitle = videoFile ? videoFile.name : (state.objectUrl ? state.title : subFiles[0].name);
+      const nextDuration = cues.length ? cues[cues.length - 1].end : state.duration;
+      const activeCourse = state.courses.find((c) => c.id === state.activeCourseId);
+      const updatingExisting = !videoFile && Boolean(activeCourse);
+
+      if (videoFile) state.desktopVideoPath = null;
       loadProject({
         title: nextTitle,
         isDemo: !nextUrl,
-        duration: cues.length ? cues[cues.length - 1].end : state.duration,
+        duration: nextDuration,
         cues,
         videoObjectUrl: nextUrl,
-        hasBurnedInSubs: false
+        nativeAudioAsset: videoFile ? null : state.nativeAudioAsset,
+        hasBurnedInSubs: updatingExisting ? Boolean(activeCourse.hasBurnedInSubs) : false
       });
-      showToast(`已拖入加载：${nextTitle}`);
+      registerOrUpdateCourse({
+        id: updatingExisting ? activeCourse.id : null,
+        title: nextTitle,
+        sourceType: videoFile ? "idb-blob" : (updatingExisting ? activeCourse.sourceType : (nextUrl ? "idb-blob" : "sub-only")),
+        desktopVideoPath: updatingExisting ? activeCourse.desktopVideoPath : null,
+        videoBlob: videoFile || null,
+        cues,
+        duration: nextDuration,
+        hasBurnedInSubs: updatingExisting ? Boolean(activeCourse.hasBurnedInSubs) : false,
+        currentTime: updatingExisting ? (activeCourse.currentTime || 0) : 0
+      });
+      showToast(`已保存为课程并加载：${nextTitle}`);
     });
 
     el.openHelpBtn.addEventListener("click", () => el.helpModal.classList.remove("hidden"));
     el.closeHelpBtn.addEventListener("click", () => el.helpModal.classList.add("hidden"));
 
-    [el.uploadModal, el.helpModal].forEach((modal) => {
+    [el.uploadModal, el.coursesModal, el.helpModal].filter(Boolean).forEach((modal) => {
       modal.addEventListener("click", (e) => {
         if (e.target === modal) modal.classList.add("hidden");
       });
@@ -2247,6 +2922,7 @@ Jensen Huang: People distill my products every single day.
         const order = ["both", "en", "zh", "none"];
         const next = order[(order.indexOf(state.subMode) + 1) % order.length];
         setSubtitleMode(next);
+        persistActiveCourseProgress(false);
       }
     });
 
@@ -2260,7 +2936,7 @@ Jensen Huang: People distill my products every single day.
     window.__echoframeApplyDesktopSession = applyDesktopVideoPayload;
   }
 
-  // Startup: in Electron auto-resume last video if available; otherwise load built-in Jensen Huang interview immediately
+  // Startup: auto-resume last saved course (with playback progress); on first launch load built-in Jensen Huang course
   async function bootstrapDefaultProject() {
     if (window.echoframeDesktop?.getInitialState) {
       try {
@@ -2270,16 +2946,38 @@ Jensen Huang: People distill my products every single day.
           return;
         }
       } catch {
-        // Fall through to bundled sample video
+        // Fall through to saved courses / bundled sample video
       }
     }
 
-    loadProject(Demo.buildBilibiliSampleProject());
+    if (state.courses.length > 0) {
+      const resumed = await openCourseById(state.courses[0].id, { silent: true });
+      if (resumed) {
+        const first = state.courses[0];
+        if (first && first.currentTime > 0.4) {
+          showToast(`已恢复上次课程：${first.title}（${Core.formatTime(first.currentTime, true)}）`, 2800);
+        }
+        return;
+      }
+    }
+
+    const sample = Demo.buildBilibiliSampleProject();
+    loadProject(sample);
+    registerOrUpdateCourse({
+      id: BUILTIN_COURSE_ID,
+      title: sample.title,
+      sourceType: "builtin",
+      cues: sample.cues,
+      duration: sample.duration,
+      hasBurnedInSubs: sample.hasBurnedInSubs,
+      currentTime: 0
+    });
   }
 
   // Bootstrap
   initTimelineScrubbing();
   initMaskBarInteractions();
   bindEvents();
+  renderCoursesUI();
   bootstrapDefaultProject();
 })();

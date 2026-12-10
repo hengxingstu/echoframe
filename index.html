@@ -26,6 +26,10 @@
     </div>
 
     <div class="header-actions">
+      <button id="openCoursesBtn" class="btn" type="button" title="查看与切换最近保存的课程">
+        <span>我的课程</span>
+        <span id="coursesCountBadge" class="count-badge">1</span>
+      </button>
       <button id="desktopOpenVideoBtn" class="btn btn-primary" type="button" style="display:none;">
         <span>打开本地视频</span>
       </button>
@@ -36,6 +40,14 @@
       <button id="openHelpBtn" class="btn btn-icon" type="button" title="快捷键说明" aria-label="快捷键说明">?</button>
     </div>
   </header>
+
+  <!-- Recent Saved Courses Quick Bar -->
+  <nav id="recentCoursesBar" class="recent-courses-bar hidden" aria-label="最近学习课程">
+    <div class="recent-courses-inner">
+      <span class="recent-courses-label">最近课程</span>
+      <div id="recentCoursesStrip" class="recent-courses-strip"></div>
+    </div>
+  </nav>
 
   <main id="workspaceRoot" class="workspace" data-mobile-panel="transcript">
     <!-- Left Column: Video Stage + Controls + Interactive Transcript -->
@@ -253,6 +265,25 @@
         <div class="controls-group">
           <button id="cancelUploadBtn" class="btn" type="button">取消</button>
           <button id="applyUploadBtn" class="btn btn-primary" type="button">开始精听</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Saved Courses Modal -->
+  <div id="coursesModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="coursesModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2 id="coursesModalTitle">我的课程（自动记录播放进度）</h2>
+        <button id="closeCoursesBtn" class="btn btn-icon" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="coursesModalList" class="courses-modal-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="coursesRestoreBuiltinBtn" class="btn" type="button">恢复黄仁勋访谈</button>
+        <div class="controls-group">
+          <button id="coursesImportNewBtn" class="btn btn-primary" type="button">+ 导入新课程</button>
         </div>
       </div>
     </div>
