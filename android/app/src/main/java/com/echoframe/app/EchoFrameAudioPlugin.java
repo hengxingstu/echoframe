@@ -106,6 +106,18 @@ public class EchoFrameAudioPlugin extends Plugin {
         return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
     }
 
+    private void abandonMediaAudioFocus() {
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+                am.abandonAudioFocusRequest(audioFocusRequest);
+            }
+        } catch (Throwable ignored) {
+            // Ignore abandon errors
+        }
+    }
+
     private void populateAudioInfo(JSObject target) {
         try {
             AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
@@ -393,6 +405,7 @@ public class EchoFrameAudioPlugin extends Plugin {
                     // Ignore pause error
                 }
             }
+            abandonMediaAudioFocus();
         }
         call.resolve();
     }

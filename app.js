@@ -60,6 +60,7 @@
     nativeVideoSyncTs: 0,
     volumeWarnedOnce: false,
     clipStopTimer: null,
+    playRequestSeq: 0,
     rafId: null,
     lastFrameTs: 0,
     lastSpokenCueId: -1,
@@ -1043,11 +1044,12 @@ Jensen Huang: People distill my products every single day.
     }
 
     state.isPlaying = true;
+    const reqSeq = ++state.playRequestSeq;
     el.playPauseBtn.textContent = "⏸ 暂停";
 
     if (!state.isDemo && state.objectUrl) {
       const startRealVideo = () => {
-        if (!state.isPlaying || state.isDemo) return;
+        if (!state.isPlaying || state.isDemo || reqSeq !== state.playRequestSeq) return;
         const nativeAudio = getNativeAndroidAudio();
         const useNativeAudio = shouldUseNativeVideoAudio();
 
@@ -1073,52 +1075,76 @@ Jensen Huang: People distill my products every single day.
               muted: false
             })
             .then((res) => {
-              if (!state.isPlaying || !shouldUseNativeVideoAudio()) {
+              if (!state.isPlaying || !shouldUseNativeVideoAudio() || reqSeq !== state.playRequestSeq) {
                 nativeAudio.pauseAsset().catch(() => {});
                 return;
               }
               warnIfDeviceVolumeMuted(res);
             })
             .catch((err) => {
+              if (reqSeq !== state.playRequestSeq) return;
               // Never swallow audio failure: surface diagnostics and automatically fall back to WebView video sound
               state.androidAudioMode = "webview";
               syncAndroidAudioButtons();
               el.videoPlayer.muted = false;
               el.videoPlayer.volume = 1;
-              if (typeof nativeAudio.requestAudioFocus === "function") {
-                nativeAudio.requestAudioFocus().catch(() => {});
-              }
               showToast(`原生音频异常，已切换网页原声：${err?.message || "未知错误"}`, 4200);
             });
         } else if (nativeAudio) {
+          // Do NOT call nativeAudio.requestAudioFocus() when WebView <video> plays its own audio!
+          // Acquiring focus from the Java plugin steals Android AudioFocus from Chromium WebView and causes
+          // "The play() request was interrupted because a pause was requested by the browser."
           if (typeof nativeAudio.pauseAsset === "function") {
             nativeAudio.pauseAsset().catch(() => {});
           }
-          if (typeof nativeAudio.requestAudioFocus === "function") {
+          if (!state.volumeWarnedOnce && typeof nativeAudio.getAudioDiagnostics === "function") {
             nativeAudio
-              .requestAudioFocus()
+              .getAudioDiagnostics()
               .then((res) => warnIfDeviceVolumeMuted(res))
               .catch(() => {});
           }
         }
 
-        const playPromise = el.videoPlayer.play();
-        if (playPromise && typeof playPromise.then === "function") {
-          playPromise
-            .then(() => {
-              if (state.isPlaying) runVideoSyncLoop();
-            })
-            .catch((err) => {
-              if (useNativeAudio && nativeAudio && typeof nativeAudio.pauseAsset === "function") {
-                nativeAudio.pauseAsset().catch(() => {});
-              }
-              state.isPlaying = false;
-              el.playPauseBtn.textContent = "▶ 播放";
-              showToast(`无法播放视频：${err?.message || "请确认编码格式"}`, 4000);
-            });
-        } else {
-          runVideoSyncLoop();
-        }
+        const attemptVideoPlay = (allowAbortRetry = true) => {
+          if (!state.isPlaying || state.isDemo || reqSeq !== state.playRequestSeq) return;
+          // If already playing (e.g. seeking between sentences while playing), no redundant play() needed
+          if (!el.videoPlayer.paused && !el.videoPlayer.ended) {
+            runVideoSyncLoop();
+            return;
+          }
+          const playPromise = el.videoPlayer.play();
+          if (playPromise && typeof playPromise.then === "function") {
+            playPromise
+              .then(() => {
+                if (state.isPlaying && reqSeq === state.playRequestSeq) {
+                  runVideoSyncLoop();
+                }
+              })
+              .catch((err) => {
+                if (reqSeq !== state.playRequestSeq || !state.isPlaying) return;
+                const isInterrupted =
+                  err?.name === "AbortError" ||
+                  /interrupted/i.test(String(err?.message || ""));
+                if (isInterrupted) {
+                  // Transient seek/focus interruption: silently retry once after the browser settles
+                  if (allowAbortRetry) {
+                    setTimeout(() => attemptVideoPlay(false), 90);
+                  }
+                  return;
+                }
+                if (useNativeAudio && nativeAudio && typeof nativeAudio.pauseAsset === "function") {
+                  nativeAudio.pauseAsset().catch(() => {});
+                }
+                state.isPlaying = false;
+                el.playPauseBtn.textContent = "▶ 播放";
+                showToast(`无法播放视频：${err?.message || "请确认编码格式"}`, 4000);
+              });
+          } else {
+            runVideoSyncLoop();
+          }
+        };
+
+        attemptVideoPlay(true);
       };
 
       if (state.videoBlobPromise && !state.videoBlobUrl) {
@@ -1220,6 +1246,7 @@ Jensen Huang: People distill my products every single day.
 
   function pausePlayback() {
     clearTimeout(state.clipStopTimer);
+    state.playRequestSeq += 1;
     state.isPlaying = false;
     el.playPauseBtn.textContent = "▶ 播放";
     cancelSpeech();
@@ -2399,9 +2426,6 @@ Jensen Huang: People distill my products every single day.
           } else {
             if (nativeAudio && typeof nativeAudio.pauseAsset === "function") {
               nativeAudio.pauseAsset().catch(() => {});
-            }
-            if (nativeAudio && typeof nativeAudio.requestAudioFocus === "function") {
-              nativeAudio.requestAudioFocus().catch(() => {});
             }
             el.videoPlayer.muted = false;
             el.videoPlayer.volume = 1;

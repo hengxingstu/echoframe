@@ -659,15 +659,18 @@ button, input, select {
 /* Floating Jump Toast */
 .jump-toast {
   position: absolute;
-  top: 14px;
+  top: 12px;
   left: 50%;
   transform: translateX(-50%) translateY(-6px);
   z-index: 30;
   background: rgba(16, 18, 22, 0.86);
   backdrop-filter: blur(8px);
   color: #fff;
-  padding: 5px 12px;
-  border-radius: 999px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  max-width: 88%;
+  text-align: center;
+  line-height: 1.4;
   font-size: 12px;
   font-weight: 500;
   opacity: 0;
