@@ -13,6 +13,7 @@
   const STORAGE_NOTES_KEY = "echoframe_custom_notes_v1";
   const STORAGE_THEME_KEY = "echoframe_theme_v1";
   const STORAGE_COURSES_KEY = "echoframe_courses_meta_v1";
+  const STORAGE_LAST_PROGRESS_KEY = "echoframe_last_progress_v1";
   const BUILTIN_COURSE_ID = "builtin_jensen";
   const MAX_SAVED_COURSES = 20;
 
@@ -48,6 +49,7 @@
     customNotes: loadJsonObj(STORAGE_NOTES_KEY),
     courses: loadJsonArray(STORAGE_COURSES_KEY),
     activeCourseId: null,
+    isSwitchingCourse: false,
     sessionVideoBlobs: new Map(),
     pendingResumeTime: null,
     objectUrl: null,
@@ -357,20 +359,72 @@ Jensen Huang: People distill my products every single day.
     }));
   }
 
+  function saveLastProgressSnapshot(course) {
+    if (!course || !course.id) return;
+    try {
+      localStorage.setItem(
+        STORAGE_LAST_PROGRESS_KEY,
+        JSON.stringify({
+          courseId: course.id,
+          currentTime: Number((course.currentTime || 0).toFixed(2)),
+          duration: Number((course.duration || 0).toFixed(2)),
+          playbackRate: course.playbackRate || 1,
+          subMode: course.subMode || "both",
+          updatedAt: course.updatedAt || Date.now()
+        })
+      );
+    } catch {
+      // Ignore storage failure
+    }
+  }
+
+  function hydrateLastProgressSnapshot() {
+    const snap = loadJsonObj(STORAGE_LAST_PROGRESS_KEY);
+    if (!snap || !snap.courseId || !state.courses.length) return;
+    const idx = state.courses.findIndex((c) => c.id === snap.courseId);
+    if (idx === -1) return;
+    const course = state.courses[idx];
+    const snapTime = Number(snap.currentTime) || 0;
+    const courseTime = Number(course.currentTime) || 0;
+    const snapTs = Number(snap.updatedAt) || 0;
+    const courseTs = Number(course.updatedAt) || 0;
+    if (snapTs >= courseTs || (snapTime > 0.4 && courseTime <= 0.4)) {
+      course.currentTime = snapTime;
+      if (Number(snap.duration) > 0) course.duration = Number(snap.duration);
+      if (snap.playbackRate) course.playbackRate = snap.playbackRate;
+      if (snap.subMode) course.subMode = snap.subMode;
+      course.updatedAt = Math.max(snapTs, courseTs);
+    }
+    if (idx > 0) {
+      state.courses.splice(idx, 1);
+      state.courses.unshift(course);
+    }
+  }
+
   function saveCoursesMeta() {
     try {
       localStorage.setItem(STORAGE_COURSES_KEY, JSON.stringify(state.courses));
+      return true;
     } catch {
-      // If localStorage quota is tight, trim oldest courses and retry once
-      if (state.courses.length > 3) {
-        const dropped = state.courses.splice(state.courses.length - 1, 1);
-        if (dropped[0]) CourseVideoDB.remove(dropped[0].id);
+      // If localStorage quota is tight (e.g. multiple 2000+ cue courses), trim oldest non-active courses until save succeeds
+      while (state.courses.length > 1) {
+        let dropIdx = state.courses.length - 1;
+        if (state.courses[dropIdx]?.id === state.activeCourseId) {
+          dropIdx -= 1;
+        }
+        if (dropIdx < 0) break;
+        const [dropped] = state.courses.splice(dropIdx, 1);
+        if (dropped && dropped.id !== BUILTIN_COURSE_ID) {
+          CourseVideoDB.remove(dropped.id);
+        }
         try {
           localStorage.setItem(STORAGE_COURSES_KEY, JSON.stringify(state.courses));
+          return true;
         } catch {
-          // Ignore quota failure
+          // Continue trimming
         }
       }
+      return false;
     }
   }
 
@@ -449,26 +503,94 @@ Jensen Huang: People distill my products every single day.
     }
 
     state.activeCourseId = courseId;
+    saveLastProgressSnapshot(record);
     saveCoursesMeta();
     renderCoursesUI();
     return record;
   }
 
   function persistActiveCourseProgress(shouldRender = false) {
-    if (!state.activeCourseId) return;
+    if (!state.activeCourseId || state.isSwitchingCourse) return;
     const course = state.courses.find((c) => c.id === state.activeCourseId);
     if (!course) return;
-    course.currentTime = Number((state.currentTime || 0).toFixed(2));
+
+    let effectiveTime = Number(state.currentTime) || 0;
+    if (state.pendingResumeTime !== null && state.pendingResumeTime > 0.4) {
+      effectiveTime = state.pendingResumeTime;
+    } else if (
+      !state.isDemo &&
+      state.objectUrl &&
+      el.videoPlayer &&
+      el.videoPlayer.readyState >= 1 &&
+      Number.isFinite(el.videoPlayer.currentTime) &&
+      (state.isPlaying || el.videoPlayer.currentTime > 0.05 || effectiveTime <= 0.4)
+    ) {
+      effectiveTime = el.videoPlayer.currentTime;
+    }
+
+    course.currentTime = Number(effectiveTime.toFixed(2));
     if (Number.isFinite(state.duration) && state.duration > 0) {
       course.duration = Number(state.duration.toFixed(2));
     }
     course.playbackRate = state.playbackRate;
     course.subMode = state.subMode;
     course.updatedAt = Date.now();
+    saveLastProgressSnapshot(course);
     saveCoursesMeta();
     if (shouldRender) {
       renderCoursesUI();
     }
+  }
+
+  function flushPendingResumeSeek() {
+    if (state.pendingResumeTime === null || state.pendingResumeTime <= 0.4) return false;
+    const maxDur =
+      !state.isDemo &&
+      state.objectUrl &&
+      Number.isFinite(el.videoPlayer.duration) &&
+      el.videoPlayer.duration > 0
+        ? el.videoPlayer.duration
+        : state.duration;
+    const resumeAt = maxDur > 0.5
+      ? Math.min(state.pendingResumeTime, Math.max(0, maxDur - 0.5))
+      : state.pendingResumeTime;
+
+    if (state.isDemo || !state.objectUrl) {
+      state.currentTime = resumeAt;
+      state.pendingResumeTime = null;
+      syncUiToTime(resumeAt, true);
+      drawDemoCanvas();
+      return true;
+    }
+
+    state.currentTime = resumeAt;
+    syncUiToTime(resumeAt, true);
+
+    if (el.videoPlayer.readyState < 1) {
+      return false;
+    }
+
+    try {
+      if (Math.abs(el.videoPlayer.currentTime - resumeAt) > 0.5) {
+        el.videoPlayer.currentTime = resumeAt;
+      }
+    } catch {
+      return false;
+    }
+
+    if (shouldUseNativeVideoAudio()) {
+      const nativeAudio = getNativeAndroidAudio();
+      if (nativeAudio && typeof nativeAudio.seekAsset === "function") {
+        nativeAudio.seekAsset({ positionMs: Math.round(resumeAt * 1000) }).catch(() => {});
+      }
+    }
+
+    // Verify seek actually moved the media clock (Android WebView sometimes ignores seek during early loadedmetadata)
+    if (Math.abs(el.videoPlayer.currentTime - resumeAt) <= 1.2) {
+      state.pendingResumeTime = null;
+      return true;
+    }
+    return false;
   }
 
   function applyPendingCourseResume(course) {
@@ -490,14 +612,7 @@ Jensen Huang: People distill my products every single day.
       state.pendingResumeTime = targetTime;
       state.currentTime = targetTime;
       syncUiToTime(targetTime, true);
-      if (el.videoPlayer.readyState >= 1) {
-        try {
-          el.videoPlayer.currentTime = targetTime;
-          state.pendingResumeTime = null;
-        } catch {
-          // Wait for loadedmetadata
-        }
-      }
+      flushPendingResumeSeek();
     } else {
       state.pendingResumeTime = null;
     }
@@ -507,9 +622,18 @@ Jensen Huang: People distill my products every single day.
     const course = state.courses.find((c) => c.id === courseId);
     if (!course) return false;
 
+    // Persist previous active course BEFORE switching
     if (state.activeCourseId && state.activeCourseId !== courseId) {
       persistActiveCourseProgress(false);
     }
+
+    // Snapshot target course's saved resume state BEFORE loadProject() resets playback state
+    const resumeSnapshot = {
+      currentTime: Number(course.currentTime) || 0,
+      duration: Number(course.duration) || 0,
+      playbackRate: course.playbackRate || 1,
+      subMode: course.subMode || null
+    };
 
     // Move opened course to top of recent list
     const idx = state.courses.findIndex((c) => c.id === courseId);
@@ -517,90 +641,89 @@ Jensen Huang: People distill my products every single day.
       state.courses.splice(idx, 1);
       state.courses.unshift(course);
     }
-    course.updatedAt = Date.now();
-    state.activeCourseId = course.id;
 
-    if (course.sourceType === "builtin") {
-      const sample = Demo.buildBilibiliSampleProject();
-      const cues = course.cues && course.cues.length ? hydrateStoredCues(course.cues) : sample.cues;
+    const finalizeOpen = () => {
+      state.activeCourseId = course.id;
+      course.currentTime = resumeSnapshot.currentTime;
+      course.updatedAt = Date.now();
+      applyPendingCourseResume(resumeSnapshot);
+      saveLastProgressSnapshot(course);
+      saveCoursesMeta();
+      renderCoursesUI();
+      if (el.coursesModal) el.coursesModal.classList.add("hidden");
+      if (!silent) {
+        const resumeNote = resumeSnapshot.currentTime > 0.4
+          ? ` · 恢复至 ${Core.formatTime(resumeSnapshot.currentTime, true)}`
+          : "";
+        showToast(`已切换课程：${course.title}${resumeNote}`);
+      }
+    };
+
+    state.isSwitchingCourse = true;
+    try {
+      if (course.sourceType === "builtin") {
+        const sample = Demo.buildBilibiliSampleProject();
+        const cues = course.cues && course.cues.length ? hydrateStoredCues(course.cues) : sample.cues;
+        state.desktopVideoPath = null;
+        loadProject({
+          ...sample,
+          cues
+        });
+        finalizeOpen();
+        return true;
+      }
+
+      if (course.sourceType === "desktop-path" && course.desktopVideoPath && window.echoframeDesktop?.openVideoByPath) {
+        const picked = await window.echoframeDesktop.openVideoByPath(course.desktopVideoPath);
+        if (!picked) {
+          showToast("该本地视频文件已移动或删除，可点右侧 ✕ 移除此课程", 3800);
+          return false;
+        }
+        const cues = course.cues && course.cues.length
+          ? hydrateStoredCues(course.cues)
+          : (picked.primarySub?.text ? Core.parseSubtitles(picked.primarySub.text) : []);
+        state.desktopVideoPath = picked.videoPath;
+        loadProject({
+          title: course.title || picked.title,
+          isDemo: false,
+          duration: course.duration || (cues.length ? cues[cues.length - 1].end : 60),
+          cues,
+          videoObjectUrl: picked.videoUrl,
+          hasBurnedInSubs: course.hasBurnedInSubs
+        });
+        finalizeOpen();
+        return true;
+      }
+
+      const cues = hydrateStoredCues(course.cues);
+      let videoUrl = null;
+      if (course.hasVideo) {
+        let blob = state.sessionVideoBlobs.get(course.id) || null;
+        if (!blob) {
+          blob = await CourseVideoDB.load(course.id);
+          if (blob) state.sessionVideoBlobs.set(course.id, blob);
+        }
+        if (blob) {
+          videoUrl = URL.createObjectURL(blob);
+        } else if (!silent) {
+          showToast("原视频未缓存离线副本，已恢复该课程的字幕与进度（可重新选视频关联）", 4200);
+        }
+      }
+
       state.desktopVideoPath = null;
       loadProject({
-        ...sample,
-        cues
-      });
-      applyPendingCourseResume(course);
-      saveCoursesMeta();
-      renderCoursesUI();
-      if (el.coursesModal) el.coursesModal.classList.add("hidden");
-      if (!silent) {
-        const resumeNote = course.currentTime > 0.4 ? ` · 恢复至 ${Core.formatTime(course.currentTime, true)}` : "";
-        showToast(`已切换课程：${course.title}${resumeNote}`);
-      }
-      return true;
-    }
-
-    if (course.sourceType === "desktop-path" && course.desktopVideoPath && window.echoframeDesktop?.openVideoByPath) {
-      const picked = await window.echoframeDesktop.openVideoByPath(course.desktopVideoPath);
-      if (!picked) {
-        showToast("该本地视频文件已移动或删除，可点右侧 ✕ 移除此课程", 3800);
-        return false;
-      }
-      const cues = course.cues && course.cues.length
-        ? hydrateStoredCues(course.cues)
-        : (picked.primarySub?.text ? Core.parseSubtitles(picked.primarySub.text) : []);
-      state.desktopVideoPath = picked.videoPath;
-      loadProject({
-        title: course.title || picked.title,
-        isDemo: false,
+        title: course.title,
+        isDemo: !videoUrl,
         duration: course.duration || (cues.length ? cues[cues.length - 1].end : 60),
         cues,
-        videoObjectUrl: picked.videoUrl,
+        videoObjectUrl: videoUrl,
         hasBurnedInSubs: course.hasBurnedInSubs
       });
-      applyPendingCourseResume(course);
-      saveCoursesMeta();
-      renderCoursesUI();
-      if (el.coursesModal) el.coursesModal.classList.add("hidden");
-      if (!silent) {
-        const resumeNote = course.currentTime > 0.4 ? ` · 恢复至 ${Core.formatTime(course.currentTime, true)}` : "";
-        showToast(`已切换课程：${course.title}${resumeNote}`);
-      }
+      finalizeOpen();
       return true;
+    } finally {
+      state.isSwitchingCourse = false;
     }
-
-    const cues = hydrateStoredCues(course.cues);
-    let videoUrl = null;
-    if (course.hasVideo) {
-      let blob = state.sessionVideoBlobs.get(course.id) || null;
-      if (!blob) {
-        blob = await CourseVideoDB.load(course.id);
-        if (blob) state.sessionVideoBlobs.set(course.id, blob);
-      }
-      if (blob) {
-        videoUrl = URL.createObjectURL(blob);
-      } else if (!silent) {
-        showToast("原视频未缓存离线副本，已恢复该课程的字幕与进度（可重新选视频关联）", 4200);
-      }
-    }
-
-    state.desktopVideoPath = null;
-    loadProject({
-      title: course.title,
-      isDemo: !videoUrl,
-      duration: course.duration || (cues.length ? cues[cues.length - 1].end : 60),
-      cues,
-      videoObjectUrl: videoUrl,
-      hasBurnedInSubs: course.hasBurnedInSubs
-    });
-    applyPendingCourseResume(course);
-    saveCoursesMeta();
-    renderCoursesUI();
-    if (el.coursesModal) el.coursesModal.classList.add("hidden");
-    if (!silent) {
-      const resumeNote = course.currentTime > 0.4 ? ` · 恢复至 ${Core.formatTime(course.currentTime, true)}` : "";
-      showToast(`已切换课程：${course.title}${resumeNote}`);
-    }
-    return true;
   }
 
   function deleteCourseById(courseId) {
@@ -943,7 +1066,7 @@ Jensen Huang: People distill my products every single day.
     nativeAudioAsset = null,
     hasBurnedInSubs = false
   }) {
-    pausePlayback();
+    pausePlayback({ persist: false });
     if (state.objectUrl && state.objectUrl !== videoObjectUrl && state.objectUrl.startsWith("blob:")) {
       URL.revokeObjectURL(state.objectUrl);
     }
@@ -1074,12 +1197,22 @@ Jensen Huang: People distill my products every single day.
         el.videoPlayer.muted = useNativeAudio;
         el.videoPlayer.volume = 1;
         el.videoPlayer.playbackRate = state.playbackRate;
-        if (Math.abs(el.videoPlayer.currentTime - state.currentTime) > 0.12) {
+        const desiredTime =
+          state.pendingResumeTime !== null && state.pendingResumeTime > 0.4
+            ? state.pendingResumeTime
+            : state.currentTime;
+        if (Math.abs(el.videoPlayer.currentTime - desiredTime) > 0.12) {
           try {
-            el.videoPlayer.currentTime = state.currentTime;
+            el.videoPlayer.currentTime = desiredTime;
+            state.currentTime = desiredTime;
+            if (Math.abs(el.videoPlayer.currentTime - desiredTime) <= 1.2) {
+              state.pendingResumeTime = null;
+            }
           } catch {
             // Ignore seek before metadata ready
           }
+        } else if (state.pendingResumeTime !== null) {
+          state.pendingResumeTime = null;
         }
 
         if (useNativeAudio && nativeAudio && typeof nativeAudio.playAsset === "function") {
@@ -1262,9 +1395,25 @@ Jensen Huang: People distill my products every single day.
     }
   }
 
-  function pausePlayback() {
+  function pausePlayback(opts = null) {
+    const shouldPersist =
+      opts && typeof opts === "object" && "persist" in opts ? Boolean(opts.persist) : true;
     clearTimeout(state.clipStopTimer);
     state.playRequestSeq += 1;
+
+    // Capture the most accurate media clock before pausing
+    if (
+      !state.isDemo &&
+      state.objectUrl &&
+      el.videoPlayer &&
+      el.videoPlayer.readyState >= 1 &&
+      state.pendingResumeTime === null &&
+      Number.isFinite(el.videoPlayer.currentTime) &&
+      (state.isPlaying || el.videoPlayer.currentTime > 0.05)
+    ) {
+      state.currentTime = el.videoPlayer.currentTime;
+    }
+
     state.isPlaying = false;
     el.playPauseBtn.textContent = "▶ 播放";
     cancelSpeech();
@@ -1284,7 +1433,9 @@ Jensen Huang: People distill my products every single day.
       state.rafId = null;
     }
     drawDemoCanvas();
-    persistActiveCourseProgress(true);
+    if (shouldPersist) {
+      persistActiveCourseProgress(true);
+    }
   }
 
   function togglePlayback() {
@@ -1294,6 +1445,7 @@ Jensen Huang: People distill my products every single day.
 
   function seekTo(timeSec, { autoplay = true, wordIndex = null, toast = "" } = {}) {
     clearTimeout(state.clipStopTimer);
+    state.pendingResumeTime = null;
     const clamped = Math.max(0, Math.min(state.duration, timeSec));
     state.currentTime = clamped;
 
@@ -1552,6 +1704,19 @@ Jensen Huang: People distill my products every single day.
   function handleVideoTimeUpdate() {
     if (state.isDemo) return;
     const t = el.videoPlayer.currentTime;
+
+    // While waiting for a restored course timestamp to seek on Android WebView, ignore stale 0s timeupdate events
+    if (state.pendingResumeTime !== null && state.pendingResumeTime > 0.4) {
+      if (Math.abs(t - state.pendingResumeTime) <= 1.2) {
+        state.pendingResumeTime = null;
+      } else {
+        if (el.videoPlayer.readyState >= 1) {
+          flushPendingResumeSeek();
+        }
+        return;
+      }
+    }
+
     const prevCue = state.cues[state.activeCueIndex];
     const useNativeAudio = shouldUseNativeVideoAudio();
     const nativeAudio = useNativeAudio ? getNativeAndroidAudio() : null;
@@ -2706,19 +2871,26 @@ Jensen Huang: People distill my products every single day.
         renderTimelineMarkers();
       }
       if (state.pendingResumeTime !== null && state.pendingResumeTime > 0.4) {
-        const resumeAt = Math.min(state.pendingResumeTime, Math.max(0, state.duration - 0.5));
-        state.pendingResumeTime = null;
-        try {
-          el.videoPlayer.currentTime = resumeAt;
-        } catch {
-          // Ignore seek error
-        }
-        state.currentTime = resumeAt;
-        syncUiToTime(resumeAt, true);
+        flushPendingResumeSeek();
       } else {
         syncUiToTime(state.currentTime || 0, false);
       }
       persistActiveCourseProgress(true);
+    });
+    el.videoPlayer.addEventListener("loadeddata", () => {
+      if (state.pendingResumeTime !== null && state.pendingResumeTime > 0.4) {
+        flushPendingResumeSeek();
+      }
+    });
+    el.videoPlayer.addEventListener("canplay", () => {
+      if (state.pendingResumeTime !== null && state.pendingResumeTime > 0.4) {
+        flushPendingResumeSeek();
+      }
+    });
+    el.videoPlayer.addEventListener("pause", () => {
+      if (!state.isSwitchingCourse && state.pendingResumeTime === null) {
+        persistActiveCourseProgress(true);
+      }
     });
     el.videoPlayer.addEventListener("timeupdate", handleVideoTimeUpdate);
     el.videoPlayer.addEventListener("ended", pausePlayback);
@@ -2934,6 +3106,7 @@ Jensen Huang: People distill my products every single day.
           state.pendingResumeTime = saved.time;
           state.currentTime = saved.time;
           syncUiToTime(saved.time, true);
+          flushPendingResumeSeek();
         }
       }
 
@@ -3024,11 +3197,20 @@ Jensen Huang: People distill my products every single day.
       if (state.isPlaying && state.activeCourseId) {
         persistActiveCourseProgress(true);
       }
-    }, 1800);
+    }, 1500);
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
         persistActiveCourseProgress(false);
       }
+    });
+    window.addEventListener("pagehide", () => {
+      persistActiveCourseProgress(false);
+    });
+    window.addEventListener("blur", () => {
+      persistActiveCourseProgress(false);
+    });
+    document.addEventListener("pause", () => {
+      persistActiveCourseProgress(false);
     });
     window.addEventListener("beforeunload", () => {
       persistActiveCourseProgress(false);
@@ -3193,6 +3375,7 @@ Jensen Huang: People distill my products every single day.
   }
 
   // Bootstrap
+  hydrateLastProgressSnapshot();
   initTimelineScrubbing();
   initMaskBarInteractions();
   bindEvents();
