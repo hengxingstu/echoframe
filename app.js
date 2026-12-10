@@ -136,11 +136,77 @@
     videoFileInput: document.getElementById("videoFileInput"),
     subFileInput: document.getElementById("subFileInput"),
     zhSubFileInput: document.getElementById("zhSubFileInput"),
+    pasteSubTextarea: document.getElementById("pasteSubTextarea"),
+    copyPromptABtn: document.getElementById("copyPromptABtn"),
+    copyPromptBBtn: document.getElementById("copyPromptBBtn"),
+    aiPromptPreviewA: document.getElementById("aiPromptPreviewA"),
+    aiPromptPreviewB: document.getElementById("aiPromptPreviewB"),
     themeToggleBtn: document.getElementById("themeToggleBtn"),
     openHelpBtn: document.getElementById("openHelpBtn"),
     helpModal: document.getElementById("helpModal"),
     closeHelpBtn: document.getElementById("closeHelpBtn")
   };
+
+  const AI_SUBTITLE_PROMPTS = {
+    A: `请逐字听写这段视频/音频中的英文对话，并翻译成自然流畅的中文，严格按标准 SRT 双语字幕格式输出（用于英语精听软件 EchoFrame 导入）。
+
+必须严格遵守以下格式规范：
+1. 仅输出纯 SRT 内容，不要添加任何开场白、解释或总结。
+2. 时间轴格式必须严格为 HH:MM:SS,mmm --> HH:MM:SS,mmm，按时间递增且不得重叠。
+3. 断句适合精听跟读：每条字幕控制在 1 个完整意群或短句（约 2~6 秒，8~18 个英文词），不要把长段落塞进同一条。
+4. 每条字幕固定为两行正文，且用空行分隔下一条：
+   - 第一行：纯英文原文（严禁混入中文或括号注释）。如果能区分说话人，请在英文开头使用英文名加英文冒号和空格，如 "Host: " 或 "Jensen Huang: "（长度不超过 18 字符）。
+   - 第二行：对应的地道中文翻译（保留口语感，不要机翻腔）。
+5. 英文保留正常标点符号（逗号、句号、问号等），不要使用 HTML/ASS 样式标签。
+
+输出示例：
+1
+00:00:00,000 --> 00:00:03,200
+Host: I had one other related question which is about distillation,
+我还有一个相关问题，关于蒸馏，
+
+2
+00:00:13,800 --> 00:00:16,200
+Jensen Huang: People distill my products every single day.
+人们每天都在蒸馏我的产品。`,
+    B: `请把下面这份英文 SRT 字幕改造成 EchoFrame 精听软件可用的中英双语 SRT。
+
+严格要求：
+1. 保持每一条的序号和原始时间轴（HH:MM:SS,mmm --> HH:MM:SS,mmm）一字不改。
+2. 每条保留原英文在第一行（仅修正明显拼写错误，不要删改词序，不要加中文注释），紧跟第二行添加自然地道的中文翻译。
+3. 如果某条英文原本被拆成了两行，合并成单行英文，再在下一行写中文。
+4. 仅输出最终的纯 SRT 文本，不要任何额外说明。
+
+以下是原始英文 SRT：
+（把原 SRT 内容粘贴在这里）`
+  };
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall back to execCommand on restricted WebViews
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
+  }
 
   function loadJsonSet(key) {
     try {
@@ -1632,14 +1698,15 @@
     showToast(`已导出 ${targetList.length} 个生词为 CSV`);
   }
 
-  // File Upload Handling
+  // File Upload & Pasted SRT Handling
   async function applyLocalUploads() {
     const videoFile = el.videoFileInput.files[0];
     const subFile = el.subFileInput.files[0];
     const zhSubFile = el.zhSubFileInput.files[0];
+    const pastedRaw = (el.pasteSubTextarea?.value || "").trim();
 
-    if (!videoFile && !subFile) {
-      showToast("请至少选择一个视频文件或字幕文件");
+    if (!videoFile && !subFile && !pastedRaw) {
+      showToast("请至少选择一个视频文件、字幕文件，或在下方粘贴 SRT 字幕文本");
       return;
     }
 
@@ -1652,12 +1719,29 @@
         const zhCues = Core.parseSubtitles(rawZh);
         cues = Core.mergeBilingualCues(cues, zhCues);
       }
+    } else if (pastedRaw) {
+      // Strip optional Markdown code fences (e.g. ```srt ... ```) if copied straight from an AI response
+      const cleaned = pastedRaw.replace(/^```[a-zA-Z0-9_-]*\s*\n?/gm, "").replace(/\n?```\s*$/gm, "").trim();
+      const parsed = Core.parseSubtitles(cleaned);
+      if (!parsed.length) {
+        showToast("粘贴内容未识别到有效 SRT 时间轴（需包含 00:00:00,000 --> 00:00:03,200）", 4000);
+        return;
+      }
+      cues = parsed;
+      if (zhSubFile) {
+        const rawZh = await zhSubFile.text();
+        const zhCues = Core.parseSubtitles(rawZh);
+        cues = Core.mergeBilingualCues(cues, zhCues);
+      }
     }
 
     const videoUrl = videoFile ? URL.createObjectURL(videoFile) : state.objectUrl;
     const nextIsDemo = videoFile ? false : (state.objectUrl ? false : state.isDemo);
     const nextDemoAudioUrl = nextIsDemo ? state.demoAudioUrl : null;
-    const title = videoFile ? videoFile.name : (state.objectUrl ? state.title : subFile.name);
+    const nextNativeAudioAsset = videoFile ? null : state.nativeAudioAsset;
+    const title = videoFile
+      ? videoFile.name
+      : (state.objectUrl ? state.title : (subFile ? subFile.name : "粘贴双语字幕"));
     const nextDuration = !videoFile && state.objectUrl
       ? state.duration
       : (cues.length ? cues[cues.length - 1].end : 60);
@@ -1668,9 +1752,11 @@
       duration: nextDuration,
       cues,
       videoObjectUrl: videoUrl,
-      demoAudioUrl: nextDemoAudioUrl
+      demoAudioUrl: nextDemoAudioUrl,
+      nativeAudioAsset: nextNativeAudioAsset
     });
 
+    if (el.pasteSubTextarea) el.pasteSubTextarea.value = "";
     el.uploadModal.classList.add("hidden");
     showToast(`已加载：${title}（${cues.length} 句字幕）`);
   }
@@ -1888,6 +1974,28 @@
     el.closeUploadBtn.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
     el.cancelUploadBtn.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
     el.applyUploadBtn.addEventListener("click", applyLocalUploads);
+
+    // AI Subtitle Prompt Previews & 1-Click Copy
+    if (el.aiPromptPreviewA) el.aiPromptPreviewA.textContent = AI_SUBTITLE_PROMPTS.A;
+    if (el.aiPromptPreviewB) el.aiPromptPreviewB.textContent = AI_SUBTITLE_PROMPTS.B;
+
+    const handleCopyPrompt = async (key) => {
+      const promptText = AI_SUBTITLE_PROMPTS[key];
+      if (!promptText) return;
+      const ok = await copyTextToClipboard(promptText);
+      const label = key === "A" ? "模板 A（音视频直出双语 SRT）" : "模板 B（英文 SRT 补全中文）";
+      showToast(ok ? `已复制${label}，直接粘贴发给 AI 即可` : "复制失败，请展开下方全文手动复制", 3000);
+    };
+
+    if (el.copyPromptABtn) {
+      el.copyPromptABtn.addEventListener("click", () => handleCopyPrompt("A"));
+    }
+    if (el.copyPromptBBtn) {
+      el.copyPromptBBtn.addEventListener("click", () => handleCopyPrompt("B"));
+    }
+    el.uploadModal.querySelectorAll("[data-copy-prompt]").forEach((btn) => {
+      btn.addEventListener("click", () => handleCopyPrompt(btn.dataset.copyPrompt));
+    });
     el.resetDemoBtn.addEventListener("click", () => {
       state.desktopVideoPath = null;
       if (window.echoframeDesktop?.clearLastSession) {

@@ -203,6 +203,50 @@
           <small>若第 2 步仅上传了英文字幕，可在此补充中文 .srt/.vtt，系统会按时间轴自动对齐合并。</small>
           <input id="zhSubFileInput" type="file" accept="*/*" />
         </div>
+
+        <div class="upload-field">
+          <label for="pasteSubTextarea">4. 可选：直接粘贴 AI 生成的 SRT 字幕文本（免建文件）</label>
+          <small>把 AI 输出的双语 SRT 直接粘贴到下方即可加载（自动忽略 Markdown 代码块标记，优先级低于第 2 步上传的文件）。</small>
+          <textarea
+            id="pasteSubTextarea"
+            class="paste-sub-textarea"
+            rows="4"
+            placeholder="1&#10;00:00:00,000 --> 00:00:03,200&#10;Host: I had one other related question which is about distillation,&#10;我还有一个相关问题，关于蒸馏，"
+          ></textarea>
+        </div>
+
+        <div class="ai-prompt-card">
+          <div class="ai-prompt-header">
+            <div>
+              <div class="ai-prompt-title">AI 双语字幕提示词（100% 对齐 EchoFrame 格式）</div>
+              <small>点下方按钮一键复制提示词发给 AI，生成结果直接粘贴回第 4 步即可精听。</small>
+            </div>
+            <div class="ai-prompt-actions">
+              <button id="copyPromptABtn" class="btn btn-primary" type="button">复制模板 A（音视频直出）</button>
+              <button id="copyPromptBBtn" class="btn" type="button">复制模板 B（英文补中文）</button>
+            </div>
+          </div>
+
+          <details class="ai-prompt-details">
+            <summary>查看两份完整提示词全文</summary>
+            <div class="ai-prompt-list">
+              <div class="ai-prompt-item">
+                <div class="ai-prompt-item-head">
+                  <span>模板 A · 直接上传视频/音频给多模态 AI（如 Gemini）</span>
+                  <button class="chip-btn" type="button" data-copy-prompt="A">复制模板 A</button>
+                </div>
+                <pre id="aiPromptPreviewA" class="ai-prompt-pre"></pre>
+              </div>
+              <div class="ai-prompt-item">
+                <div class="ai-prompt-item-head">
+                  <span>模板 B · 已有带时间轴的英文 SRT，交给任意 AI 补全中文</span>
+                  <button class="chip-btn" type="button" data-copy-prompt="B">复制模板 B</button>
+                </div>
+                <pre id="aiPromptPreviewB" class="ai-prompt-pre"></pre>
+              </div>
+            </div>
+          </details>
+        </div>
       </div>
       <div class="modal-footer">
         <button id="resetDemoBtn" class="btn" type="button">恢复黄仁勋访谈实例</button>
