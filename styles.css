@@ -1072,28 +1072,126 @@ kbd {
   text-align: center;
 }
 
-/* Responsive */
+.mobile-panel-tabs {
+  display: none;
+}
+
+.transcript-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Responsive & Android Mobile Ergonomics */
 @media (max-width: 1024px) {
   .workspace {
     grid-template-columns: 1fr;
-    padding: 14px;
+    padding: 12px 12px calc(18px + env(safe-area-inset-bottom, 0px));
+    gap: 12px;
+  }
+
+  .app-header {
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
+  }
+
+  .video-sticky-wrap {
+    position: sticky;
+    top: calc(55px + env(safe-area-inset-top, 0px));
+    z-index: 30;
+    background: var(--bg);
+    padding-bottom: 4px;
+  }
+
+  .mobile-panel-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+  }
+
+  .mobile-panel-tab {
+    border: none;
+    background: transparent;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .mobile-panel-tab.active {
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .workspace[data-mobile-panel="transcript"] .vocab-sidebar {
+    display: none;
+  }
+
+  .workspace[data-mobile-panel="vocab"] .transcript-card {
+    display: none;
   }
 
   .vocab-sidebar {
     position: static;
-    height: 460px;
-    min-height: 380px;
+    height: auto;
+    min-height: 360px;
+    max-height: 55vh;
+  }
+
+  .transcript-list {
+    max-height: 52vh;
   }
 }
 
 @media (max-width: 640px) {
   .app-header {
-    padding: 10px 14px;
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 10px;
   }
 
   .source-pill,
-  .brand-cn {
+  .brand-cn,
+  .transcript-hint,
+  .mask-drag-label {
     display: none;
+  }
+
+  .video-stage {
+    border-radius: 12px;
+  }
+
+  .control-card {
+    padding: 10px 12px;
+  }
+
+  .btn {
+    height: 36px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .mask-mini-btn {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+
+  .mask-peek-btn {
+    background: rgba(245, 182, 56, 0.28);
+    border-color: rgba(245, 182, 56, 0.65);
+    font-weight: 600;
+  }
+
+  .mask-resize-handle {
+    width: 24px;
+    height: 24px;
   }
 
   .cue-row {
@@ -1106,3 +1204,4 @@ kbd {
     align-items: center;
   }
 }
+

@@ -1,0 +1,9 @@
+{
+  "appId": "com.echoframe.app",
+  "appName": "EchoFrame",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#14161a"
+  }
+}

@@ -5,6 +5,12 @@ node_modules/
 dist/
 release/
 out/
+www/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/public/
 
 # Local third-party sample media assets (keep repo clean & copyright-safe)
 assets/

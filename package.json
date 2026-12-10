@@ -1,8 +1,8 @@
 {
   "name": "echoframe",
   "productName": "EchoFrame",
-  "version": "0.2.0",
-  "description": "EchoFrame (回声帧) — Sentence & word-level interactive bilingual video language learning desktop app.",
+  "version": "0.3.0",
+  "description": "EchoFrame (回声帧) — Sentence & word-level interactive bilingual video language learning app for Desktop (Electron) & Android (Capacitor).",
   "main": "electron/main.js",
   "author": "EchoFrame Contributors",
   "license": "MIT",
@@ -11,6 +11,8 @@
     "english-learning",
     "bilingual-subtitles",
     "electron",
+    "android",
+    "capacitor",
     "video-player",
     "listening-practice"
   ],
@@ -23,9 +25,13 @@
     "dist": "electron-builder --publish never",
     "dist:win": "electron-builder --win --publish never",
     "dist:mac": "electron-builder --mac --publish never",
-    "dist:linux": "electron-builder --linux --publish never"
+    "dist:linux": "electron-builder --linux --publish never",
+    "android:prepare": "node scripts/prepare-web.js",
+    "android:sync": "node scripts/prepare-web.js && npx cap sync android",
+    "android:apk": "npm run android:sync && cd android && ./gradlew assembleDebug"
   },
   "devDependencies": {
+    "@capacitor/cli": "^7.6.11",
     "electron": "^33.2.0",
     "electron-builder": "^25.1.8"
   },
@@ -75,5 +81,9 @@
         "AppImage"
       ]
     }
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/core": "^7.6.11"
   }
 }

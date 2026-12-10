@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">EchoFrame</string>
+    <string name="title_activity_main">EchoFrame</string>
+    <string name="package_name">com.echoframe.app</string>
+    <string name="custom_url_scheme">com.echoframe.app</string>
+</resources>

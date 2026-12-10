@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>EchoFrame 回声帧 — 逐句精听与字幕交互学习工坊</title>
   <meta name="description" content="EchoFrame（回声帧）：零 AI 依赖的本地视频精听与双语字幕交互学习最小可用版本，支持句级/词级点击定位回放、右侧语境生词辅助以及可拖拽字幕遮罩条。" />
   <link rel="stylesheet" href="./styles.css" />
@@ -37,36 +37,38 @@
     </div>
   </header>
 
-  <main class="workspace">
+  <main id="workspaceRoot" class="workspace" data-mobile-panel="transcript">
     <!-- Left Column: Video Stage + Controls + Interactive Transcript -->
     <section class="left-column" aria-label="视频学习区">
-      <div id="videoStage" class="video-stage">
-        <video id="videoPlayer" class="hidden" playsinline preload="auto"></video>
-        <canvas id="demoCanvas" width="960" height="540" aria-label="内置英语访谈示例画面"></canvas>
+      <div class="video-sticky-wrap">
+        <div id="videoStage" class="video-stage">
+          <video id="videoPlayer" class="hidden" playsinline preload="auto"></video>
+          <canvas id="demoCanvas" width="960" height="540" aria-label="内置英语访谈示例画面"></canvas>
 
-        <!-- Interactive Bilingual Overlay Subtitle -->
-        <div id="subtitleOverlay" class="subtitle-overlay">
-          <div id="overlayEn" class="overlay-en"></div>
-          <div id="overlayZh" class="overlay-zh"></div>
-        </div>
-
-        <!-- Draggable & Resizable Subtitle Mask Bar -->
-        <div id="maskBar" class="mask-bar hidden" data-style="solid" role="region" aria-label="字幕遮罩条">
-          <div class="mask-toolbar">
-            <span class="mask-drag-label">⋮⋮ 字幕遮罩条（可拖拽移动 / 右下角缩放）</span>
-            <div class="mask-actions">
-              <button class="mask-mini-btn active" data-mask-style="solid" type="button">纯黑</button>
-              <button class="mask-mini-btn" data-mask-style="blur" type="button">模糊</button>
-              <button class="mask-mini-btn" data-mask-style="tint" type="button">半透</button>
-              <button id="maskPeekBtn" class="mask-mini-btn" type="button" title="按住或按 Alt 临时偷看">按住偷看</button>
-              <button id="maskCloseBtn" class="mask-mini-btn" type="button" aria-label="关闭遮罩条">✕</button>
-            </div>
+          <!-- Interactive Bilingual Overlay Subtitle -->
+          <div id="subtitleOverlay" class="subtitle-overlay">
+            <div id="overlayEn" class="overlay-en"></div>
+            <div id="overlayZh" class="overlay-zh"></div>
           </div>
-          <div class="mask-hint">盲听训练中 · 按住 Alt 键或“按住偷看”临时显示字幕</div>
-          <div id="maskResizeHandle" class="mask-resize-handle" title="拖拽调整遮罩条尺寸"></div>
-        </div>
 
-        <div id="jumpToast" class="jump-toast" role="status" aria-live="polite"></div>
+          <!-- Draggable & Resizable Subtitle Mask Bar -->
+          <div id="maskBar" class="mask-bar hidden" data-style="solid" role="region" aria-label="字幕遮罩条">
+            <div class="mask-toolbar">
+              <span class="mask-drag-label">⋮⋮ 遮罩条（可拖拽 / 缩放）</span>
+              <div class="mask-actions">
+                <button class="mask-mini-btn active" data-mask-style="solid" type="button">纯黑</button>
+                <button class="mask-mini-btn" data-mask-style="blur" type="button">模糊</button>
+                <button class="mask-mini-btn" data-mask-style="tint" type="button">半透</button>
+                <button id="maskPeekBtn" class="mask-mini-btn mask-peek-btn" type="button" title="按住或按 Alt 临时偷看">按住偷看</button>
+                <button id="maskCloseBtn" class="mask-mini-btn" type="button" aria-label="关闭遮罩条">✕</button>
+              </div>
+            </div>
+            <div class="mask-hint">盲听训练中 · 按住“按住偷看”或 Alt 键临时显示字幕</div>
+            <div id="maskResizeHandle" class="mask-resize-handle" title="拖拽调整遮罩条尺寸"></div>
+          </div>
+
+          <div id="jumpToast" class="jump-toast" role="status" aria-live="polite"></div>
+        </div>
       </div>
 
       <!-- Precision Playback & Subtitle Control Bar -->
@@ -125,6 +127,14 @@
         </div>
       </div>
 
+      <!-- Mobile-only Switcher between Transcript & Contextual Vocabulary -->
+      <div id="mobilePanelTabs" class="mobile-panel-tabs" role="tablist" aria-label="移动端内容切换">
+        <button type="button" class="mobile-panel-tab active" data-mobile-tab="transcript" role="tab">逐句台本</button>
+        <button type="button" class="mobile-panel-tab" data-mobile-tab="vocab" role="tab">
+          语境生词 <span id="mobileVocabBadge" class="count-badge">0</span>
+        </button>
+      </div>
+
       <!-- Interactive Bilingual Transcript -->
       <section class="transcript-card" aria-label="逐句交互台本">
         <div class="panel-header">
@@ -133,7 +143,7 @@
             <span id="cueCountBadge" class="count-badge">10 句</span>
           </h2>
           <div class="controls-group">
-            <span style="font-size:12px;color:var(--text-muted);">点击时间戳播整句 · 点击任意单词精准定位</span>
+            <span class="transcript-hint">点击时间戳播整句 · 点击任意单词精准定位</span>
             <button id="autoScrollBtn" class="btn btn-toggle active" type="button" style="height:28px;font-size:12px;">自动跟随</button>
           </div>
         </div>
@@ -181,14 +191,14 @@
 
         <div class="upload-field">
           <label for="subFileInput">2. 选择双语字幕文件（.srt / .vtt / .ass）</label>
-          <small>自动识别同一时间轴内的英文行与中文行，并按词级估算时间戳实现点词跳转。</small>
-          <input id="subFileInput" type="file" accept=".srt,.vtt,.ass,.ssa,.txt" />
+          <small>自动识别同一时间轴内的英文行与中文行，并按词级估算时间戳实现点词跳转（安卓已放宽类型过滤）。</small>
+          <input id="subFileInput" type="file" accept="*/*" />
         </div>
 
         <div class="upload-field">
           <label for="zhSubFileInput">3. 可选：单独的中文外挂字幕（如中英分属两个文件）</label>
           <small>若第 2 步仅上传了英文字幕，可在此补充中文 .srt/.vtt，系统会按时间轴自动对齐合并。</small>
-          <input id="zhSubFileInput" type="file" accept=".srt,.vtt,.ass,.ssa,.txt" />
+          <input id="zhSubFileInput" type="file" accept="*/*" />
         </div>
       </div>
       <div class="modal-footer">

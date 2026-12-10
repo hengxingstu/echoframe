@@ -690,6 +690,8 @@
     }
 
     el.vocabCountBadge.textContent = String(list.length);
+    const mobileBadge = document.getElementById("mobileVocabBadge");
+    if (mobileBadge) mobileBadge.textContent = String(list.length);
     el.vocabScroll.innerHTML = "";
 
     if (!list.length) {
@@ -1250,6 +1252,21 @@
       state.vocabQuery = el.vocabSearchInput.value;
       renderVocabSidebar();
     });
+
+    // Mobile Transcript / Vocab panel switcher
+    const workspaceRoot = document.getElementById("workspaceRoot");
+    const mobilePanelTabs = document.getElementById("mobilePanelTabs");
+    if (workspaceRoot && mobilePanelTabs) {
+      mobilePanelTabs.querySelectorAll(".mobile-panel-tab").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const panel = btn.dataset.mobileTab;
+          workspaceRoot.dataset.mobilePanel = panel;
+          mobilePanelTabs.querySelectorAll(".mobile-panel-tab").forEach((b) => {
+            b.classList.toggle("active", b === btn);
+          });
+        });
+      });
+    }
 
     el.exportVocabBtn.addEventListener("click", exportVocabCsv);
 
