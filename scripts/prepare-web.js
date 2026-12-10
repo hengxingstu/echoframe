@@ -3,7 +3,15 @@ const path = require("node:path");
 
 const root = path.resolve(__dirname, "..");
 const outDir = path.join(root, "www");
-const webFiles = ["index.html", "styles.css", "lexicon.js", "demo-data.js", "demo-audio.mp3", "app.js"];
+const webFiles = [
+  "index.html",
+  "styles.css",
+  "lexicon.js",
+  "demo-data.js",
+  "jensen-demo.mp4",
+  "jensen-audio.mp3",
+  "app.js"
+];
 
 fs.rmSync(outDir, { recursive: true, force: true });
 fs.mkdirSync(outDir, { recursive: true });

@@ -41,11 +41,17 @@
     savedWords: loadJsonSet(STORAGE_SAVED_KEY),
     customNotes: loadJsonObj(STORAGE_NOTES_KEY),
     objectUrl: null,
+    videoBlobUrl: null,
+    videoBlobPromise: null,
+    nativeAudioAsset: null,
+    androidAudioMode: "native", // native | webview
     demoAudioUrl: null,
     demoAudioBlobUrl: null,
     demoAudioReady: false,
     demoClockMode: "timer", // native | audio | timer
     nativePollTs: 0,
+    nativeVideoSyncTs: 0,
+    volumeWarnedOnce: false,
     clipStopTimer: null,
     rafId: null,
     lastFrameTs: 0,
@@ -59,6 +65,23 @@
       return cap.Plugins.EchoFrameAudio;
     }
     return null;
+  }
+
+  function isCapacitorNative() {
+    return Boolean(
+      window.Capacitor &&
+      typeof window.Capacitor.isNativePlatform === "function" &&
+      window.Capacitor.isNativePlatform()
+    );
+  }
+
+  function shouldUseNativeVideoAudio() {
+    return Boolean(
+      !state.isDemo &&
+      getNativeAndroidAudio() &&
+      state.nativeAudioAsset &&
+      state.androidAudioMode === "native"
+    );
   }
 
   // DOM References
@@ -89,6 +112,8 @@
     loopCueBtn: document.getElementById("loopCueBtn"),
     autoPauseBtn: document.getElementById("autoPauseBtn"),
     demoVoiceBtn: document.getElementById("demoVoiceBtn"),
+    androidAudioModeBtn: document.getElementById("androidAudioModeBtn"),
+    androidAudioTestBtn: document.getElementById("androidAudioTestBtn"),
     speedSelect: document.getElementById("speedSelect"),
     subModeGroup: document.getElementById("subModeGroup"),
     maskToggleBtn: document.getElementById("maskToggleBtn"),
@@ -144,13 +169,35 @@
     }
   }
 
-  function showToast(msg) {
+  function showToast(msg, durationMs = 2200) {
     el.jumpToast.textContent = msg;
     el.jumpToast.classList.add("visible");
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => {
       el.jumpToast.classList.remove("visible");
-    }, 2000);
+    }, durationMs);
+  }
+
+  function warnIfDeviceVolumeMuted(audioInfo) {
+    if (!audioInfo) return;
+    if (audioInfo.isMuted || audioInfo.streamVolume === 0) {
+      showToast("检测到手机媒体音量为 0 或已静音，请按侧边音量+键调大媒体音量", 4500);
+      state.volumeWarnedOnce = true;
+    }
+  }
+
+  function syncAndroidAudioButtons() {
+    const isAndroid = isCapacitorNative();
+    if (el.androidAudioTestBtn) {
+      el.androidAudioTestBtn.style.display = isAndroid ? "" : "none";
+    }
+    if (el.androidAudioModeBtn) {
+      const showMode = isAndroid && Boolean(state.nativeAudioAsset);
+      el.androidAudioModeBtn.style.display = showMode ? "" : "none";
+      const isNative = state.androidAudioMode === "native";
+      el.androidAudioModeBtn.textContent = isNative ? "原生音频" : "网页原声";
+      el.androidAudioModeBtn.classList.toggle("active", isNative);
+    }
   }
 
   function cancelSpeech() {
@@ -238,6 +285,40 @@
     }
   }
 
+  // Fetch bundled MP4 into an in-memory Blob URL on Capacitor Android so <video> never hits WebViewLocalServer Range bugs
+  function preloadVideoBlob(url) {
+    const targetUrl = url;
+    const promise = fetch(targetUrl)
+      .then((resp) => {
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return resp.arrayBuffer();
+      })
+      .then((buf) => {
+        if (state.objectUrl !== targetUrl) return null; // Project changed while loading
+        if (state.videoBlobUrl) {
+          URL.revokeObjectURL(state.videoBlobUrl);
+        }
+        const blobUrl = URL.createObjectURL(new Blob([buf], { type: "video/mp4" }));
+        state.videoBlobUrl = blobUrl;
+        el.videoPlayer.src = blobUrl;
+        el.videoPlayer.muted = shouldUseNativeVideoAudio();
+        el.videoPlayer.volume = 1;
+        el.videoPlayer.playbackRate = state.playbackRate;
+        el.videoPlayer.load();
+        return blobUrl;
+      })
+      .catch((err) => {
+        if (state.objectUrl === targetUrl) {
+          el.videoPlayer.src = targetUrl;
+          el.videoPlayer.load();
+          showToast(`视频预加载回退：${err?.message || "直接加载"}`, 3200);
+        }
+        return null;
+      });
+    state.videoBlobPromise = promise;
+    return promise;
+  }
+
   // Load project data (Real Video, Bilibili Instance, or Built-in Demo)
   function loadProject({
     title,
@@ -246,12 +327,19 @@
     cues,
     videoObjectUrl = null,
     demoAudioUrl = null,
+    nativeAudioAsset = null,
     hasBurnedInSubs = false
   }) {
     pausePlayback();
     if (state.objectUrl && state.objectUrl !== videoObjectUrl && state.objectUrl.startsWith("blob:")) {
       URL.revokeObjectURL(state.objectUrl);
     }
+    if (state.videoBlobUrl) {
+      URL.revokeObjectURL(state.videoBlobUrl);
+      state.videoBlobUrl = null;
+    }
+    state.videoBlobPromise = null;
+
     if (state.demoAudioBlobUrl) {
       URL.revokeObjectURL(state.demoAudioBlobUrl);
       state.demoAudioBlobUrl = null;
@@ -267,13 +355,16 @@
     state.selectedWordKey = null;
     state.lastSpokenCueId = -1;
     state.objectUrl = videoObjectUrl;
+    state.nativeAudioAsset = !isDemo ? nativeAudioAsset : null;
     state.demoAudioUrl = isDemo ? demoAudioUrl : null;
     state.demoAudioReady = false;
     state.demoClockMode = "timer";
+    state.nativeVideoSyncTs = 0;
 
     el.sourcePill.textContent = title;
     el.demoVoiceBtn.style.display = isDemo ? "" : "none";
     el.demoHardSubBtn.style.display = isDemo ? "" : "none";
+    syncAndroidAudioButtons();
 
     if (el.demoAudio) {
       el.demoAudio.pause();
@@ -291,11 +382,15 @@
     } else {
       el.demoCanvas.classList.add("hidden");
       el.videoPlayer.classList.remove("hidden");
-      el.videoPlayer.src = videoObjectUrl;
-      el.videoPlayer.muted = false;
+      el.videoPlayer.muted = shouldUseNativeVideoAudio();
       el.videoPlayer.volume = 1;
       el.videoPlayer.playbackRate = state.playbackRate;
-      el.videoPlayer.load();
+      if (isCapacitorNative() && !videoObjectUrl.startsWith("blob:")) {
+        preloadVideoBlob(videoObjectUrl);
+      } else {
+        el.videoPlayer.src = videoObjectUrl;
+        el.videoPlayer.load();
+      }
       // Avoid double-overlapping subtitles when the source video already has burned-in subtitles
       setSubtitleMode(hasBurnedInSubs ? "none" : "both");
     }
@@ -343,22 +438,85 @@
     el.playPauseBtn.textContent = "⏸ 暂停";
 
     if (!state.isDemo && state.objectUrl) {
-      el.videoPlayer.muted = false;
-      el.videoPlayer.volume = 1;
-      el.videoPlayer.playbackRate = state.playbackRate;
-      const playPromise = el.videoPlayer.play();
-      if (playPromise && typeof playPromise.then === "function") {
-        playPromise
-          .then(() => {
-            if (state.isPlaying) runVideoSyncLoop();
-          })
-          .catch(() => {
-            state.isPlaying = false;
-            el.playPauseBtn.textContent = "▶ 播放";
-            showToast("无法播放视频，请确认设备支持该视频/音频编码");
-          });
+      const startRealVideo = () => {
+        if (!state.isPlaying || state.isDemo) return;
+        const nativeAudio = getNativeAndroidAudio();
+        const useNativeAudio = shouldUseNativeVideoAudio();
+
+        el.videoPlayer.muted = useNativeAudio;
+        el.videoPlayer.volume = 1;
+        el.videoPlayer.playbackRate = state.playbackRate;
+        if (Math.abs(el.videoPlayer.currentTime - state.currentTime) > 0.12) {
+          try {
+            el.videoPlayer.currentTime = state.currentTime;
+          } catch {
+            // Ignore seek before metadata ready
+          }
+        }
+
+        if (useNativeAudio && nativeAudio && typeof nativeAudio.playAsset === "function") {
+          cancelSpeech();
+          state.nativeVideoSyncTs = performance.now();
+          nativeAudio
+            .playAsset({
+              asset: state.nativeAudioAsset,
+              positionMs: Math.round(state.currentTime * 1000),
+              rate: state.playbackRate,
+              muted: false
+            })
+            .then((res) => {
+              if (!state.isPlaying || !shouldUseNativeVideoAudio()) {
+                nativeAudio.pauseAsset().catch(() => {});
+                return;
+              }
+              warnIfDeviceVolumeMuted(res);
+            })
+            .catch((err) => {
+              // Never swallow audio failure: surface diagnostics and automatically fall back to WebView video sound
+              state.androidAudioMode = "webview";
+              syncAndroidAudioButtons();
+              el.videoPlayer.muted = false;
+              el.videoPlayer.volume = 1;
+              if (typeof nativeAudio.requestAudioFocus === "function") {
+                nativeAudio.requestAudioFocus().catch(() => {});
+              }
+              showToast(`原生音频异常，已切换网页原声：${err?.message || "未知错误"}`, 4200);
+            });
+        } else if (nativeAudio) {
+          if (typeof nativeAudio.pauseAsset === "function") {
+            nativeAudio.pauseAsset().catch(() => {});
+          }
+          if (typeof nativeAudio.requestAudioFocus === "function") {
+            nativeAudio
+              .requestAudioFocus()
+              .then((res) => warnIfDeviceVolumeMuted(res))
+              .catch(() => {});
+          }
+        }
+
+        const playPromise = el.videoPlayer.play();
+        if (playPromise && typeof playPromise.then === "function") {
+          playPromise
+            .then(() => {
+              if (state.isPlaying) runVideoSyncLoop();
+            })
+            .catch((err) => {
+              if (useNativeAudio && nativeAudio && typeof nativeAudio.pauseAsset === "function") {
+                nativeAudio.pauseAsset().catch(() => {});
+              }
+              state.isPlaying = false;
+              el.playPauseBtn.textContent = "▶ 播放";
+              showToast(`无法播放视频：${err?.message || "请确认编码格式"}`, 4000);
+            });
+        } else {
+          runVideoSyncLoop();
+        }
+      };
+
+      if (state.videoBlobPromise && !state.videoBlobUrl) {
+        state.videoBlobPromise.finally(startRealVideo);
       } else {
-        runVideoSyncLoop();
+        startRealVideo();
       }
       return;
     }
@@ -392,6 +550,7 @@
             nativeAudio.pauseAsset().catch(() => {});
             return;
           }
+          warnIfDeviceVolumeMuted(res);
           if (res && res.durationMs > 0) {
             state.duration = Math.max(state.duration, res.durationMs / 1000);
           }
@@ -400,8 +559,8 @@
           state.nativePollTs = 0;
           runDemoLoop("native");
         })
-        .catch(() => {
-          // Fallback to WebView Blob <audio> if native asset playback ever fails
+        .catch((err) => {
+          showToast(`原生音频失败，回退网页音频：${err?.message || ""}`, 3500);
           startWebDemoAudio(startFallbackTimerDemo);
         });
       return;
@@ -485,7 +644,17 @@
     state.currentTime = clamped;
 
     if (!state.isDemo && state.objectUrl) {
-      el.videoPlayer.currentTime = clamped;
+      try {
+        el.videoPlayer.currentTime = clamped;
+      } catch {
+        // Ignore seek before metadata ready
+      }
+      if (shouldUseNativeVideoAudio()) {
+        const nativeAudio = getNativeAndroidAudio();
+        if (nativeAudio && typeof nativeAudio.seekAsset === "function") {
+          nativeAudio.seekAsset({ positionMs: Math.round(clamped * 1000) }).catch(() => {});
+        }
+      }
     } else if (state.isDemo && state.demoAudioUrl) {
       const nativeAudio = getNativeAndroidAudio();
       if (nativeAudio && typeof nativeAudio.seekAsset === "function") {
@@ -722,11 +891,16 @@
     if (state.isDemo) return;
     const t = el.videoPlayer.currentTime;
     const prevCue = state.cues[state.activeCueIndex];
+    const useNativeAudio = shouldUseNativeVideoAudio();
+    const nativeAudio = useNativeAudio ? getNativeAndroidAudio() : null;
 
     if (prevCue && state.isPlaying && t >= prevCue.end - 0.04) {
       if (state.loopCue) {
         el.videoPlayer.currentTime = prevCue.start;
         state.currentTime = prevCue.start;
+        if (nativeAudio && typeof nativeAudio.seekAsset === "function") {
+          nativeAudio.seekAsset({ positionMs: Math.round(prevCue.start * 1000) }).catch(() => {});
+        }
         syncUiToTime(state.currentTime, false);
         return;
       }
@@ -734,6 +908,34 @@
         pausePlayback();
         showToast("句末已自动暂停 · 按 Space 继续");
         return;
+      }
+    }
+
+    // Periodically keep muted <video> tightly lip-synced to Android native MediaPlayer clock
+    if (useNativeAudio && state.isPlaying && nativeAudio && typeof nativeAudio.getAssetStatus === "function") {
+      const now = performance.now();
+      if (now - state.nativeVideoSyncTs > 320) {
+        state.nativeVideoSyncTs = now;
+        nativeAudio
+          .getAssetStatus()
+          .then((st) => {
+            if (!state.isPlaying || !shouldUseNativeVideoAudio()) return;
+            if (st && st.lastError) {
+              state.androidAudioMode = "webview";
+              syncAndroidAudioButtons();
+              el.videoPlayer.muted = false;
+              el.videoPlayer.volume = 1;
+              showToast(`原生音频异常，已切换网页原声：${st.lastError}`, 4200);
+              return;
+            }
+            if (st && st.ready && st.playing) {
+              const nativeSec = st.positionMs / 1000;
+              if (Math.abs(nativeSec - el.videoPlayer.currentTime) > 0.28) {
+                el.videoPlayer.currentTime = nativeSec;
+              }
+            }
+          })
+          .catch(() => {});
       }
     }
 
@@ -1519,10 +1721,81 @@
       }
     });
 
+    if (el.androidAudioModeBtn) {
+      el.androidAudioModeBtn.addEventListener("click", () => {
+        state.androidAudioMode = state.androidAudioMode === "native" ? "webview" : "native";
+        syncAndroidAudioButtons();
+        const nativeAudio = getNativeAndroidAudio();
+        const isNative = state.androidAudioMode === "native";
+        if (state.isPlaying && !state.isDemo && state.objectUrl) {
+          if (isNative && nativeAudio && state.nativeAudioAsset) {
+            el.videoPlayer.muted = true;
+            nativeAudio
+              .playAsset({
+                asset: state.nativeAudioAsset,
+                positionMs: Math.round(el.videoPlayer.currentTime * 1000),
+                rate: state.playbackRate,
+                muted: false
+              })
+              .then((res) => warnIfDeviceVolumeMuted(res))
+              .catch((err) => showToast(`原生音频切换失败：${err?.message || ""}`, 4000));
+          } else {
+            if (nativeAudio && typeof nativeAudio.pauseAsset === "function") {
+              nativeAudio.pauseAsset().catch(() => {});
+            }
+            if (nativeAudio && typeof nativeAudio.requestAudioFocus === "function") {
+              nativeAudio.requestAudioFocus().catch(() => {});
+            }
+            el.videoPlayer.muted = false;
+            el.videoPlayer.volume = 1;
+          }
+        } else {
+          el.videoPlayer.muted = shouldUseNativeVideoAudio();
+        }
+        showToast(isNative ? "已切换至：安卓原生 MediaPlayer 音频" : "已切换至：WebView 视频原声", 2600);
+      });
+    }
+
+    if (el.androidAudioTestBtn) {
+      el.androidAudioTestBtn.addEventListener("click", async () => {
+        const nativeAudio = getNativeAndroidAudio();
+        if (!nativeAudio || typeof nativeAudio.testBeep !== "function") {
+          showToast("未检测到原生 EchoFrameAudio 插件，当前仅使用网页音频", 4200);
+          return;
+        }
+        try {
+          const res = await nativeAudio.testBeep();
+          const diag = typeof nativeAudio.getAudioDiagnostics === "function"
+            ? await nativeAudio.getAudioDiagnostics()
+            : res;
+          const vol = diag?.streamVolume ?? res?.streamVolume ?? "?";
+          const maxVol = diag?.maxVolume ?? res?.maxVolume ?? "?";
+          const outputs = diag?.outputs || res?.outputs || "默认输出";
+          const mutedFlag = diag?.isMuted || res?.isMuted || vol === 0;
+          if (mutedFlag) {
+            showToast(`⚠️ 提示音已发但媒体音量为 0/静音（输出：${outputs}），请按音量+键`, 5500);
+          } else if (res?.played) {
+            const errNote = diag?.lastError ? ` · 错误:${diag.lastError}` : "";
+            showToast(`🔊 已播放原生提示音 · 媒体音量 ${vol}/${maxVol} · 输出:${outputs}${errNote}`, 5000);
+          } else {
+            showToast(`测音失败：${res?.error || "AudioTrack 异常"}`, 4500);
+          }
+        } catch (err) {
+          showToast(`原生测音调用失败：${err?.message || "未知错误"}`, 4500);
+        }
+      });
+    }
+
     el.speedSelect.addEventListener("change", () => {
       state.playbackRate = Number(el.speedSelect.value) || 1;
       if (!state.isDemo && state.objectUrl) {
         el.videoPlayer.playbackRate = state.playbackRate;
+        if (shouldUseNativeVideoAudio()) {
+          const nativeAudio = getNativeAndroidAudio();
+          if (nativeAudio && typeof nativeAudio.setAssetRate === "function") {
+            nativeAudio.setAssetRate({ rate: state.playbackRate }).catch(() => {});
+          }
+        }
       }
       if (state.isDemo && state.demoAudioUrl) {
         const nativeAudio = getNativeAndroidAudio();
@@ -1879,7 +2152,7 @@
     window.__echoframeApplyDesktopSession = applyDesktopVideoPayload;
   }
 
-  // Startup: in Electron auto-resume last video if available; otherwise load built-in demo immediately
+  // Startup: in Electron auto-resume last video if available; otherwise load built-in Jensen Huang interview immediately
   async function bootstrapDefaultProject() {
     if (window.echoframeDesktop?.getInitialState) {
       try {
@@ -1889,23 +2162,11 @@
           return;
         }
       } catch {
-        // Fall through to demo
+        // Fall through to bundled sample video
       }
     }
 
-    const sample = Demo.buildBilibiliSampleProject();
-    if (window.location.protocol.startsWith("http")) {
-      try {
-        const resp = await fetch(sample.videoObjectUrl, { method: "HEAD" });
-        if (resp.ok) {
-          loadProject(sample);
-          return;
-        }
-      } catch {
-        // Fall through to synthetic demo
-      }
-    }
-    loadProject(Demo.buildDemoProject());
+    loadProject(Demo.buildBilibiliSampleProject());
   }
 
   // Bootstrap

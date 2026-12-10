@@ -208,32 +208,14 @@ window.EchoFrameDemo = (() => {
       duration: 74.0,
       isDemo: false,
       hasBurnedInSubs: true,
-      videoObjectUrl: "./assets/BV12WaZ69EWf.mp4",
+      videoObjectUrl: "./jensen-demo.mp4",
+      nativeAudioAsset: "jensen-audio.mp3",
       cues
     };
   }
 
   function buildDemoProject() {
-    const core = window.EchoFrameCore;
-    const cues = STUDIO_DEMO_CUES.map((c, idx) => ({
-      id: idx,
-      start: c.start,
-      end: c.end,
-      speaker: c.speaker,
-      role: c.role,
-      en: c.en,
-      zh: c.zh,
-      words: core.computeWordTimings(c.en, c.start, c.end)
-    }));
-
-    return {
-      title: "Deep Listening Studio Interview (内置双人精听示例)",
-      duration: cues[cues.length - 1].end,
-      isDemo: true,
-      hasBurnedInSubs: false,
-      demoAudioUrl: "./demo-audio.mp3",
-      cues
-    };
+    return buildBilibiliSampleProject();
   }
 
   return { buildBilibiliSampleProject, buildDemoProject };
