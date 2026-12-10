@@ -41,6 +41,8 @@
     savedWords: loadJsonSet(STORAGE_SAVED_KEY),
     customNotes: loadJsonObj(STORAGE_NOTES_KEY),
     objectUrl: null,
+    demoAudioUrl: null,
+    demoAudioReady: false,
     rafId: null,
     lastFrameTs: 0,
     lastSpokenCueId: -1,
@@ -52,6 +54,7 @@
     sourcePill: document.getElementById("sourcePill"),
     videoStage: document.getElementById("videoStage"),
     videoPlayer: document.getElementById("videoPlayer"),
+    demoAudio: document.getElementById("demoAudio"),
     demoCanvas: document.getElementById("demoCanvas"),
     subtitleOverlay: document.getElementById("subtitleOverlay"),
     overlayEn: document.getElementById("overlayEn"),
@@ -139,18 +142,45 @@
   }
 
   function cancelSpeech() {
+    if (window.EchoFrameAndroidTTS && typeof window.EchoFrameAndroidTTS.stop === "function") {
+      try {
+        window.EchoFrameAndroidTTS.stop();
+      } catch {
+        // Ignore bridge errors
+      }
+    }
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
   }
 
-  function speakText(text, rate = 1) {
-    if (!("speechSynthesis" in window) || !text) return;
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = "en-US";
-    utter.rate = Math.max(0.5, Math.min(2, rate));
-    window.speechSynthesis.speak(utter);
+  function speakText(text, rate = 1, { isUserAction = false } = {}) {
+    if (!text) return;
+    const clampedRate = Math.max(0.5, Math.min(2, rate));
+
+    if (window.EchoFrameAndroidTTS && typeof window.EchoFrameAndroidTTS.isAvailable === "function") {
+      try {
+        if (window.EchoFrameAndroidTTS.isAvailable()) {
+          const ok = window.EchoFrameAndroidTTS.speak(text, clampedRate);
+          if (ok) return;
+        }
+      } catch {
+        // Fall through to Web Speech or warning toast
+      }
+    }
+
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = "en-US";
+      utter.rate = clampedRate;
+      window.speechSynthesis.speak(utter);
+      return;
+    }
+
+    if (isUserAction) {
+      showToast("当前设备未启用英文语音引擎，可点击 ▶ 听原片发音");
+    }
   }
 
   function speakDemoFromWord(cue, wordIndex = 0) {
@@ -165,7 +195,15 @@
   }
 
   // Load project data (Real Video, Bilibili Instance, or Synthetic Demo)
-  function loadProject({ title, isDemo, duration, cues, videoObjectUrl = null, hasBurnedInSubs = false }) {
+  function loadProject({
+    title,
+    isDemo,
+    duration,
+    cues,
+    videoObjectUrl = null,
+    demoAudioUrl = null,
+    hasBurnedInSubs = false
+  }) {
     pausePlayback();
     if (state.objectUrl && state.objectUrl !== videoObjectUrl && state.objectUrl.startsWith("blob:")) {
       URL.revokeObjectURL(state.objectUrl);
@@ -181,10 +219,25 @@
     state.selectedWordKey = null;
     state.lastSpokenCueId = -1;
     state.objectUrl = videoObjectUrl;
+    state.demoAudioUrl = isDemo ? demoAudioUrl : null;
+    state.demoAudioReady = false;
 
     el.sourcePill.textContent = title;
     el.demoVoiceBtn.style.display = isDemo ? "" : "none";
     el.demoHardSubBtn.style.display = isDemo ? "" : "none";
+
+    if (el.demoAudio) {
+      if (isDemo && demoAudioUrl) {
+        el.demoAudio.src = demoAudioUrl;
+        el.demoAudio.muted = !state.demoVoiceEnabled;
+        el.demoAudio.volume = 1;
+        el.demoAudio.playbackRate = state.playbackRate;
+        el.demoAudio.load();
+      } else {
+        el.demoAudio.pause();
+        el.demoAudio.removeAttribute("src");
+      }
+    }
 
     if (isDemo || !videoObjectUrl) {
       el.videoPlayer.classList.add("hidden");
@@ -195,6 +248,8 @@
       el.demoCanvas.classList.add("hidden");
       el.videoPlayer.classList.remove("hidden");
       el.videoPlayer.src = videoObjectUrl;
+      el.videoPlayer.muted = false;
+      el.videoPlayer.volume = 1;
       el.videoPlayer.playbackRate = state.playbackRate;
       el.videoPlayer.load();
       // Avoid double-overlapping subtitles when the source video already has burned-in subtitles
@@ -233,12 +288,15 @@
     if (state.currentTime >= state.duration - 0.05) {
       state.currentTime = 0;
       if (!state.isDemo && state.objectUrl) el.videoPlayer.currentTime = 0;
+      if (state.isDemo && state.demoAudioUrl && el.demoAudio) el.demoAudio.currentTime = 0;
     }
 
     state.isPlaying = true;
     el.playPauseBtn.textContent = "⏸ 暂停";
 
     if (!state.isDemo && state.objectUrl) {
+      el.videoPlayer.muted = false;
+      el.videoPlayer.volume = 1;
       el.videoPlayer.playbackRate = state.playbackRate;
       const playPromise = el.videoPlayer.play();
       if (playPromise && typeof playPromise.then === "function") {
@@ -249,18 +307,56 @@
           .catch(() => {
             state.isPlaying = false;
             el.playPauseBtn.textContent = "▶ 播放";
+            showToast("无法播放视频，请确认设备支持该视频/音频编码");
           });
       } else {
         runVideoSyncLoop();
       }
-    } else {
+      return;
+    }
+
+    const startFallbackTimerDemo = () => {
+      if (!state.isPlaying || !state.isDemo) return;
       state.lastFrameTs = performance.now();
       const cue = state.cues[state.activeCueIndex];
       if (cue) {
         state.lastSpokenCueId = cue.id;
         speakDemoFromWord(cue, fromWordIndex ?? Math.max(0, state.activeWordIndex));
       }
-      runDemoLoop();
+      runDemoLoop(false);
+    };
+
+    if (state.demoAudioUrl && el.demoAudio) {
+      cancelSpeech();
+      el.demoAudio.muted = !state.demoVoiceEnabled;
+      el.demoAudio.volume = 1;
+      el.demoAudio.playbackRate = state.playbackRate;
+      if (Math.abs(el.demoAudio.currentTime - state.currentTime) > 0.12) {
+        try {
+          el.demoAudio.currentTime = state.currentTime;
+        } catch {
+          // Ignore seek errors before audio metadata ready
+        }
+      }
+      const audioPromise = el.demoAudio.play();
+      if (audioPromise && typeof audioPromise.then === "function") {
+        audioPromise
+          .then(() => {
+            if (state.isPlaying) {
+              state.demoAudioReady = true;
+              runDemoLoop(true);
+            }
+          })
+          .catch(() => {
+            state.demoAudioReady = false;
+            startFallbackTimerDemo();
+          });
+      } else {
+        state.demoAudioReady = true;
+        runDemoLoop(true);
+      }
+    } else {
+      startFallbackTimerDemo();
     }
   }
 
@@ -271,6 +367,9 @@
 
     if (!state.isDemo && state.objectUrl) {
       el.videoPlayer.pause();
+    }
+    if (el.demoAudio) {
+      el.demoAudio.pause();
     }
     if (state.rafId) {
       cancelAnimationFrame(state.rafId);
@@ -290,6 +389,12 @@
 
     if (!state.isDemo && state.objectUrl) {
       el.videoPlayer.currentTime = clamped;
+    } else if (state.isDemo && state.demoAudioUrl && el.demoAudio) {
+      try {
+        el.demoAudio.currentTime = clamped;
+      } catch {
+        // Ignore seek errors before metadata loads
+      }
     }
 
     syncUiToTime(clamped, true);
@@ -358,18 +463,52 @@
     renderVocabSidebar(lookupKey);
   }
 
-  // Demo Animation Loop
-  function runDemoLoop() {
+  // Demo Animation Loop (master-clocked by real <audio> when available, with timer fallback)
+  function runDemoLoop(useAudioClock = false) {
     if (state.rafId) cancelAnimationFrame(state.rafId);
 
     const tick = (now) => {
       if (!state.isPlaying || !state.isDemo) return;
+      const prevCueIdx = state.activeCueIndex;
+      const activeCue = state.cues[prevCueIdx];
+      const audioActive = useAudioClock && state.demoAudioUrl && el.demoAudio && !el.demoAudio.paused;
+
+      if (audioActive) {
+        const t = el.demoAudio.currentTime;
+        if (activeCue && t >= activeCue.end - 0.03) {
+          if (state.loopCue) {
+            el.demoAudio.currentTime = activeCue.start;
+            state.currentTime = activeCue.start;
+            syncUiToTime(state.currentTime, false);
+            drawDemoCanvas();
+            state.rafId = requestAnimationFrame(tick);
+            return;
+          }
+          if (state.autoPause) {
+            state.currentTime = activeCue.end;
+            syncUiToTime(state.currentTime, false);
+            pausePlayback();
+            showToast("句末已自动暂停 · 按 Space 继续");
+            return;
+          }
+        }
+        if (el.demoAudio.ended || t >= state.duration) {
+          state.currentTime = state.duration;
+          syncUiToTime(state.currentTime, false);
+          pausePlayback();
+          return;
+        }
+        state.currentTime = t;
+        syncUiToTime(t, false);
+        drawDemoCanvas();
+        state.rafId = requestAnimationFrame(tick);
+        return;
+      }
+
       const dt = Math.min(0.1, (now - state.lastFrameTs) / 1000) * state.playbackRate;
       state.lastFrameTs = now;
-      const prevCueIdx = state.activeCueIndex;
       const nextTime = state.currentTime + dt;
 
-      const activeCue = state.cues[prevCueIdx];
       if (activeCue && nextTime >= activeCue.end) {
         if (state.loopCue) {
           state.currentTime = activeCue.start;
@@ -399,7 +538,7 @@
       state.currentTime = nextTime;
       syncUiToTime(state.currentTime, false);
 
-      // Speak new demo cue automatically on sentence boundary
+      // Speak new demo cue automatically on sentence boundary in timer fallback mode
       const currentCue = state.cues[state.activeCueIndex];
       if (currentCue && currentCue.id !== state.lastSpokenCueId) {
         state.lastSpokenCueId = currentCue.id;
@@ -838,7 +977,7 @@
     });
 
     actions.querySelector('[data-action="speak"]').addEventListener("click", () => {
-      speakText(item.word, 0.92);
+      speakText(item.word, 0.92, { isUserAction: true });
     });
 
     actions.querySelector('[data-action="star"]').addEventListener("click", () => {
@@ -1148,15 +1287,21 @@
       }
     }
 
-    const videoUrl = videoFile ? URL.createObjectURL(videoFile) : null;
-    const title = videoFile ? videoFile.name : subFile.name;
+    const videoUrl = videoFile ? URL.createObjectURL(videoFile) : state.objectUrl;
+    const nextIsDemo = videoFile ? false : (state.objectUrl ? false : state.isDemo);
+    const nextDemoAudioUrl = nextIsDemo ? state.demoAudioUrl : null;
+    const title = videoFile ? videoFile.name : (state.objectUrl ? state.title : subFile.name);
+    const nextDuration = !videoFile && state.objectUrl
+      ? state.duration
+      : (cues.length ? cues[cues.length - 1].end : 60);
 
     loadProject({
       title,
-      isDemo: !videoUrl,
-      duration: cues.length ? cues[cues.length - 1].end : 60,
+      isDemo: nextIsDemo,
+      duration: nextDuration,
       cues,
-      videoObjectUrl: videoUrl
+      videoObjectUrl: videoUrl,
+      demoAudioUrl: nextDemoAudioUrl
     });
 
     el.uploadModal.classList.add("hidden");
@@ -1188,6 +1333,9 @@
     el.demoVoiceBtn.addEventListener("click", () => {
       state.demoVoiceEnabled = !state.demoVoiceEnabled;
       el.demoVoiceBtn.classList.toggle("active", state.demoVoiceEnabled);
+      if (state.demoAudioUrl && el.demoAudio) {
+        el.demoAudio.muted = !state.demoVoiceEnabled;
+      }
       if (!state.demoVoiceEnabled) cancelSpeech();
     });
 
@@ -1206,6 +1354,9 @@
       state.playbackRate = Number(el.speedSelect.value) || 1;
       if (!state.isDemo && state.objectUrl) {
         el.videoPlayer.playbackRate = state.playbackRate;
+      }
+      if (state.isDemo && state.demoAudioUrl && el.demoAudio) {
+        el.demoAudio.playbackRate = state.playbackRate;
       }
       showToast(`倍速已设为 ${state.playbackRate}x`);
     });
@@ -1227,7 +1378,7 @@
       el.autoScrollBtn.classList.toggle("active", state.autoScroll);
     });
 
-    // Video element native events
+    // Video & demo audio element native events
     el.videoPlayer.addEventListener("loadedmetadata", () => {
       if (Number.isFinite(el.videoPlayer.duration) && el.videoPlayer.duration > 0) {
         state.duration = el.videoPlayer.duration;
@@ -1238,6 +1389,16 @@
     el.videoPlayer.addEventListener("timeupdate", handleVideoTimeUpdate);
     el.videoPlayer.addEventListener("ended", pausePlayback);
     el.videoPlayer.addEventListener("click", togglePlayback);
+
+    if (el.demoAudio) {
+      el.demoAudio.addEventListener("loadedmetadata", () => {
+        state.demoAudioReady = true;
+      });
+      el.demoAudio.addEventListener("error", () => {
+        state.demoAudioReady = false;
+      });
+      el.demoAudio.addEventListener("ended", pausePlayback);
+    }
 
     // Vocab tabs & search
     el.vocabTabs.querySelectorAll(".vocab-tab").forEach((tab) => {

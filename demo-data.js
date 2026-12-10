@@ -143,47 +143,47 @@ window.EchoFrameDemo = (() => {
   const STUDIO_DEMO_CUES = [
     {
       start: 0.0,
-      end: 5.4,
+      end: 8.016,
       speaker: "Maya",
       role: "Host",
       en: "Welcome back, Daniel. Many learners watch hours of English interviews, yet still hit a listening plateau.",
       zh: "欢迎回来，Daniel。很多学习者看了好几个小时的英语访谈，却依然会遇到听力瓶颈期。"
     },
     {
-      start: 5.4,
-      end: 11.2,
+      start: 8.366,
+      end: 14.054,
       speaker: "Daniel",
       role: "Guest",
       en: "That happens because passive exposure creates an illusion of comprehension without true retention.",
       zh: "之所以会这样，是因为被动的泛听接触只会制造一种“听懂了”的错觉，却没有真正的记忆留存。"
     },
     {
-      start: 11.2,
-      end: 17.0,
+      start: 14.404,
+      end: 20.644,
       speaker: "Maya",
       role: "Host",
       en: "So when subtitles stay on the screen the entire time, they slowly turn into a visual crutch?",
       zh: "所以当字幕一直留在屏幕上时，它们就会慢慢变成一种视觉拐杖？"
     },
     {
-      start: 17.0,
-      end: 23.2,
+      start: 20.994,
+      end: 28.53,
       speaker: "Daniel",
       role: "Guest",
       en: "Precisely. Your brain takes the path of least friction, reading text instead of decoding authentic speech.",
       zh: "正是如此。大脑总会选择阻力最小的路径，去阅读文字，而不是解码地道真实的语音。"
     },
     {
-      start: 23.2,
-      end: 29.4,
+      start: 28.88,
+      end: 35.48,
       speaker: "Daniel",
       role: "Guest",
       en: "Real breakthrough begins with deliberate listening: isolating one short sentence and catching every subtle nuance.",
       zh: "真正的突破始于刻意精听：拆解出一句简短的话，去捕捉其中每一个微妙的细节差别。"
     },
     {
-      start: 29.4,
-      end: 35.4,
+      start: 35.83,
+      end: 43.822,
       speaker: "Maya",
       role: "Host",
       en: "I love that. Notice how speakers drop syllables and shift intonation during a spontaneous conversation.",
@@ -227,10 +227,11 @@ window.EchoFrameDemo = (() => {
     }));
 
     return {
-      title: "Deep Listening Studio Interview (内置合成示例)",
-      duration: 35.4,
+      title: "Deep Listening Studio Interview (内置双人精听示例)",
+      duration: cues[cues.length - 1].end,
       isDemo: true,
       hasBurnedInSubs: false,
+      demoAudioUrl: "./demo-audio.mp3",
       cues
     };
   }
