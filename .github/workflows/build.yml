@@ -92,14 +92,30 @@ jobs:
         run: npm run android:sync
 
       - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug
-          cd ..
+          set -euo pipefail
           VERSION=$(node -p "require('./package.json').version")
           mkdir -p dist-android
-          cp android/app/build/outputs/apk/debug/app-debug.apk "dist-android/EchoFrame-${VERSION}-android.apk"
+          cd android
+          chmod +x gradlew
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/release.keystore
+            export ANDROID_KEYSTORE_FILE="$(pwd)/app/release.keystore"
+            ./gradlew assembleRelease
+            rm -f app/release.keystore
+            APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          else
+            ./gradlew assembleDebug
+            APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          cd ..
+          cp "android/${APK_SRC}" "dist-android/EchoFrame-${VERSION}-android.apk"
+          keytool -printcert -jarfile "dist-android/EchoFrame-${VERSION}-android.apk" | grep -E "Owner:|SHA256:" || true
           ls -lh dist-android/
 
       - name: Upload Android APK artifact
