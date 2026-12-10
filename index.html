@@ -33,6 +33,10 @@
         <span>我的课程</span>
         <span id="coursesCountBadge" class="count-badge">1</span>
       </button>
+      <button id="openSyncBtn" class="btn" type="button" title="GitHub Gist 私密云同步生词本与熟词本">
+        <span id="syncStatusDot" class="sync-dot"></span>
+        <span>云同步</span>
+      </button>
       <button id="themeToggleBtn" class="btn btn-icon" type="button" title="切换浅色/深色主题" aria-label="切换主题">◐</button>
       <button id="openHelpBtn" class="btn btn-icon" type="button" title="快捷键说明" aria-label="快捷键说明">?</button>
     </div>
@@ -294,6 +298,67 @@
         <button id="coursesRestoreBuiltinBtn" class="btn" type="button">恢复黄仁勋访谈</button>
         <div class="controls-group">
           <button id="coursesImportNewBtn" class="btn btn-primary" type="button">+ 导入课程 / 字幕</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- GitHub Gist Private Sync Modal -->
+  <div id="syncModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="syncModalTitle">
+    <div class="modal-dialog" style="max-width:520px;">
+      <div class="modal-header">
+        <h2 id="syncModalTitle">云同步（GitHub Gist 私密同步）</h2>
+        <button id="closeSyncBtn" class="btn btn-icon" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="sync-stats-grid">
+          <div class="sync-stat-card">
+            <strong id="syncSavedCount">0</strong>
+            <span>生词本</span>
+          </div>
+          <div class="sync-stat-card">
+            <strong id="syncKnownCount">0</strong>
+            <span>熟词本</span>
+          </div>
+          <div class="sync-stat-card">
+            <strong id="syncLevelText">全部生词</strong>
+            <span>英语水平</span>
+          </div>
+        </div>
+
+        <div class="upload-field">
+          <div class="sync-label-row">
+            <label for="syncTokenInput">1. GitHub Personal Access Token（仅需勾选 gist 权限）</label>
+            <button id="openGithubTokenHelpBtn" class="chip-btn" type="button">去 GitHub 生成 Token ↗</button>
+          </div>
+          <small>Token 仅保存在当前设备本地，数据存为你账号下的<strong>私密 Gist</strong>（<code>echoframe-vocab-sync.json</code>），0 服务器成本。</small>
+          <input id="syncTokenInput" class="sync-input" type="password" placeholder="粘贴 ghp_... 或 github_pat_..." autocomplete="off" />
+        </div>
+
+        <div class="upload-field">
+          <label for="syncGistIdInput">2. 私密 Gist ID（可选，留空自动查找或新建）</label>
+          <small>在新设备只需粘贴同一个 Token，点击同步即可自动发现你已有的私密 Gist 并按词级时间戳智能合并。</small>
+          <input id="syncGistIdInput" class="sync-input" type="text" placeholder="留空自动匹配或新建私密 Gist" autocomplete="off" />
+        </div>
+
+        <label class="sync-auto-row">
+          <input id="syncAutoToggle" type="checkbox" checked />
+          <span>启动 App 及修改生词本 / 熟词本后自动静默同步</span>
+        </label>
+
+        <div id="syncStatusBox" class="sync-status-box">
+          未配置 Token。也可使用下方 JSON 备份离线迁移。
+        </div>
+      </div>
+      <div class="modal-footer">
+        <div class="controls-group">
+          <button id="exportSyncJsonBtn" class="btn" type="button" title="导出完整学习档案为 JSON">导出 JSON</button>
+          <button id="importSyncJsonBtn" class="btn" type="button" title="从 JSON 文件导入并合并">导入 JSON</button>
+          <input id="importSyncJsonInput" type="file" accept="application/json,.json" style="display:none;" />
+        </div>
+        <div class="controls-group">
+          <button id="saveSyncConfigBtn" class="btn" type="button">仅保存配置</button>
+          <button id="syncNowBtn" class="btn btn-primary" type="button">立即合并同步</button>
         </div>
       </div>
     </div>

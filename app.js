@@ -13,6 +13,10 @@
   const STORAGE_NOTES_KEY = "echoframe_custom_notes_v1";
   const STORAGE_THEME_KEY = "echoframe_theme_v1";
   const STORAGE_LEVEL_KEY = "echoframe_vocab_level_v1";
+  const STORAGE_ONLINE_CACHE_KEY = "echoframe_online_dict_cache_v1";
+  const STORAGE_SYNC_CONFIG_KEY = "echoframe_gist_sync_config_v1";
+  const STORAGE_SYNC_LOG_KEY = "echoframe_sync_log_v1";
+  const SYNC_GIST_FILENAME = "echoframe-vocab-sync.json";
   const STORAGE_COURSES_KEY = "echoframe_courses_meta_v1";
   const STORAGE_LAST_PROGRESS_KEY = "echoframe_last_progress_v1";
   const BUILTIN_COURSE_ID = "builtin_jensen";
@@ -49,6 +53,12 @@
     savedWords: loadJsonSet(STORAGE_SAVED_KEY),
     knownWords: loadJsonSet(STORAGE_KNOWN_KEY),
     customNotes: loadJsonObj(STORAGE_NOTES_KEY),
+    onlineDictCache: loadJsonObj(STORAGE_ONLINE_CACHE_KEY),
+    onlineLookupPending: new Set(),
+    syncConfig: loadJsonObj(STORAGE_SYNC_CONFIG_KEY),
+    syncLog: loadJsonObj(STORAGE_SYNC_LOG_KEY),
+    syncTimer: null,
+    isSyncing: false,
     courses: loadJsonArray(STORAGE_COURSES_KEY),
     activeCourseId: null,
     isSwitchingCourse: false,
@@ -436,10 +446,588 @@
     aiPromptPreviewA: document.getElementById("aiPromptPreviewA"),
     aiPromptPreviewB: document.getElementById("aiPromptPreviewB"),
     themeToggleBtn: document.getElementById("themeToggleBtn"),
+    openSyncBtn: document.getElementById("openSyncBtn"),
+    syncStatusDot: document.getElementById("syncStatusDot"),
+    syncModal: document.getElementById("syncModal"),
+    closeSyncBtn: document.getElementById("closeSyncBtn"),
+    syncSavedCount: document.getElementById("syncSavedCount"),
+    syncKnownCount: document.getElementById("syncKnownCount"),
+    syncLevelText: document.getElementById("syncLevelText"),
+    syncTokenInput: document.getElementById("syncTokenInput"),
+    syncGistIdInput: document.getElementById("syncGistIdInput"),
+    syncAutoToggle: document.getElementById("syncAutoToggle"),
+    syncStatusBox: document.getElementById("syncStatusBox"),
+    openGithubTokenHelpBtn: document.getElementById("openGithubTokenHelpBtn"),
+    exportSyncJsonBtn: document.getElementById("exportSyncJsonBtn"),
+    importSyncJsonBtn: document.getElementById("importSyncJsonBtn"),
+    importSyncJsonInput: document.getElementById("importSyncJsonInput"),
+    saveSyncConfigBtn: document.getElementById("saveSyncConfigBtn"),
+    syncNowBtn: document.getElementById("syncNowBtn"),
     openHelpBtn: document.getElementById("openHelpBtn"),
     helpModal: document.getElementById("helpModal"),
     closeHelpBtn: document.getElementById("closeHelpBtn")
   };
+
+  // ===== PC Floating Scrollbar (Plan A) Scroll-Activity Reveal =====
+  function initSleekScrollbars() {
+    const scrollContainers = document.querySelectorAll(
+      ".transcript-list, .vocab-scroll, .modal-body, .courses-modal-list, .paste-sub-textarea, .prompt-preview-box"
+    );
+    scrollContainers.forEach((box) => {
+      let timer = null;
+      box.addEventListener(
+        "scroll",
+        () => {
+          box.classList.add("is-scrolling");
+          clearTimeout(timer);
+          timer = setTimeout(() => box.classList.remove("is-scrolling"), 750);
+        },
+        { passive: true }
+      );
+    });
+  }
+
+  // ===== Online Dictionary Lookup + Persistent Offline Cache =====
+  function saveOnlineDictCache() {
+    try {
+      const keys = Object.keys(state.onlineDictCache);
+      if (keys.length > 2000) {
+        keys
+          .sort((a, b) => (state.onlineDictCache[a]?.updatedAt || 0) - (state.onlineDictCache[b]?.updatedAt || 0))
+          .slice(0, keys.length - 1800)
+          .forEach((k) => delete state.onlineDictCache[k]);
+      }
+      localStorage.setItem(STORAGE_ONLINE_CACHE_KEY, JSON.stringify(state.onlineDictCache));
+    } catch {
+      // Ignore quota error
+    }
+  }
+
+  async function fetchOnlineWordFromBestChannel(cleanWord) {
+    // 1. Electron Desktop main process (CORS-free Youdao + Free Dictionary)
+    if (window.echoframeDesktop && typeof window.echoframeDesktop.lookupOnlineWord === "function") {
+      try {
+        return await window.echoframeDesktop.lookupOnlineWord(cleanWord);
+      } catch {
+        // Fall through
+      }
+    }
+    // 2. Capacitor Android native Java plugin (CORS-free Youdao + Free Dictionary)
+    const nativeAudio = getNativeAndroidAudio();
+    if (nativeAudio && typeof nativeAudio.lookupOnlineWord === "function") {
+      try {
+        return await nativeAudio.lookupOnlineWord({ word: cleanWord });
+      } catch {
+        // Fall through
+      }
+    }
+    // 3. Browser fallback (Free Dictionary API natively allows CORS)
+    try {
+      const res = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(cleanWord)}`);
+      if (!res.ok) return { found: false };
+      const arr = await res.json();
+      const first = Array.isArray(arr) ? arr[0] : null;
+      if (!first) return { found: false };
+      const rawPh = first.phonetic || (first.phonetics || []).find((p) => p?.text)?.text || "";
+      const ipa = rawPh ? (rawPh.startsWith("/") ? rawPh : `/${rawPh}/`) : "";
+      const m0 = first.meanings?.[0];
+      const def = m0?.definitions?.[0]?.definition || "";
+      return {
+        found: Boolean(def),
+        word: cleanWord,
+        ipa,
+        pos: m0?.partOfSpeech || "",
+        meaning: def,
+        source: "Free Dictionary"
+      };
+    } catch {
+      return { found: false };
+    }
+  }
+
+  async function lookupWordOnline(rawWord, { silent = false, focusAfter = false } = {}) {
+    const clean = Core.normalizeWord(rawWord || "");
+    if (!clean || clean.length < 2) return null;
+
+    if (state.onlineDictCache[clean]?.meaning) {
+      return state.onlineDictCache[clean];
+    }
+    if (state.onlineLookupPending.has(clean)) {
+      return null;
+    }
+
+    state.onlineLookupPending.add(clean);
+    renderVocabSidebar(focusAfter ? clean : null);
+
+    try {
+      const result = await fetchOnlineWordFromBestChannel(clean);
+      if (result && result.found && result.meaning) {
+        const entry = {
+          ipa: result.ipa || "",
+          pos: result.pos || "",
+          meaning: result.meaning,
+          source: result.source || "在线词典",
+          updatedAt: Date.now()
+        };
+        state.onlineDictCache[clean] = entry;
+        saveOnlineDictCache();
+
+        // Update matching card in state.vocabList (or add standalone card if searched directly)
+        let existing = state.vocabList.find((v) => v.key === clean);
+        if (existing) {
+          if (entry.ipa && !existing.ipa) existing.ipa = entry.ipa;
+          if (entry.pos && (!existing.pos || existing.pos === "word" || existing.pos === "vocab")) {
+            existing.pos = entry.pos;
+          }
+          existing.meaning = entry.meaning;
+          existing.source = entry.source;
+          existing.inDict = true;
+        } else {
+          state.vocabList.unshift({
+            key: clean,
+            word: clean,
+            surface: clean,
+            ipa: entry.ipa,
+            pos: entry.pos || "word",
+            meaning: entry.meaning,
+            tag: "",
+            source: entry.source,
+            inDict: true,
+            occurrences: [],
+            cueIds: [],
+            firstTime: state.currentTime || 0
+          });
+        }
+        if (!silent) {
+          showToast(`已通过「${entry.source}」查到 "${clean}" 并永久缓存离线`);
+        }
+        return entry;
+      }
+      if (!silent) {
+        showToast(`在线词库暂未查到 "${clean}"，可点击释义区手动添加笔记`);
+      }
+      return null;
+    } finally {
+      state.onlineLookupPending.delete(clean);
+      renderVocabSidebar(focusAfter ? clean : null);
+    }
+  }
+
+  // ===== GitHub Gist Private Sync (Word-Level Timestamp Merge) + JSON Backup =====
+  function ensureSyncLogStructure() {
+    if (!state.syncLog || typeof state.syncLog !== "object") state.syncLog = {};
+    if (!state.syncLog.words || typeof state.syncLog.words !== "object") state.syncLog.words = {};
+    if (!state.syncLog.notesTs || typeof state.syncLog.notesTs !== "object") state.syncLog.notesTs = {};
+    if (typeof state.syncLog.levelTs !== "number") state.syncLog.levelTs = 0;
+
+    // Backfill pre-v0.4.0 local words with baseline ts=1 so they merge cleanly with remote
+    state.knownWords.forEach((k) => {
+      if (!state.syncLog.words[k]) state.syncLog.words[k] = { status: "known", ts: 1 };
+    });
+    state.savedWords.forEach((k) => {
+      if (!state.knownWords.has(k) && !state.syncLog.words[k]) {
+        state.syncLog.words[k] = { status: "saved", ts: 1 };
+      }
+    });
+    Object.keys(state.customNotes || {}).forEach((k) => {
+      if (!state.syncLog.notesTs[k]) state.syncLog.notesTs[k] = 1;
+    });
+  }
+
+  function saveSyncLog() {
+    try {
+      localStorage.setItem(STORAGE_SYNC_LOG_KEY, JSON.stringify(state.syncLog));
+    } catch {
+      // Ignore storage error
+    }
+  }
+
+  function saveSyncConfig() {
+    try {
+      localStorage.setItem(STORAGE_SYNC_CONFIG_KEY, JSON.stringify(state.syncConfig));
+    } catch {
+      // Ignore storage error
+    }
+    updateSyncStatusUi();
+  }
+
+  function recordWordSyncState(wordKey, status) {
+    if (!wordKey) return;
+    ensureSyncLogStructure();
+    state.syncLog.words[wordKey] = { status, ts: Date.now() };
+    saveSyncLog();
+    scheduleAutoSync();
+  }
+
+  function recordNoteSyncTs(wordKey) {
+    if (!wordKey) return;
+    ensureSyncLogStructure();
+    state.syncLog.notesTs[wordKey] = Date.now();
+    saveSyncLog();
+    scheduleAutoSync();
+  }
+
+  function recordLevelSyncTs() {
+    ensureSyncLogStructure();
+    state.syncLog.levelTs = Date.now();
+    saveSyncLog();
+    scheduleAutoSync();
+  }
+
+  function scheduleAutoSync() {
+    if (!state.syncConfig?.token || state.syncConfig.autoSync === false) return;
+    clearTimeout(state.syncTimer);
+    state.syncTimer = setTimeout(() => {
+      syncWithGitHubGist({ silent: true });
+    }, 4000);
+  }
+
+  function buildLocalSyncPayload() {
+    ensureSyncLogStructure();
+    const words = {};
+    Object.entries(state.syncLog.words).forEach(([k, entry]) => {
+      if (entry && entry.status && typeof entry.ts === "number") {
+        words[k] = { status: entry.status, ts: entry.ts };
+      }
+    });
+    // Ensure current Sets are reflected even if mutated elsewhere
+    state.knownWords.forEach((k) => {
+      if (!words[k] || words[k].status !== "known") {
+        words[k] = { status: "known", ts: words[k]?.ts || Date.now() };
+      }
+    });
+    state.savedWords.forEach((k) => {
+      if (!state.knownWords.has(k) && (!words[k] || words[k].status !== "saved")) {
+        words[k] = { status: "saved", ts: words[k]?.ts || Date.now() };
+      }
+    });
+
+    const notes = {};
+    Object.keys(state.syncLog.notesTs).forEach((k) => {
+      const meaning = state.customNotes[k]?.meaning || "";
+      notes[k] = {
+        meaning,
+        ts: state.syncLog.notesTs[k] || 1
+      };
+    });
+    Object.entries(state.customNotes || {}).forEach(([k, v]) => {
+      if (!notes[k]) {
+        notes[k] = { meaning: v?.meaning || "", ts: 1 };
+      }
+    });
+
+    return {
+      schemaVersion: 1,
+      app: "EchoFrame",
+      updatedAt: Date.now(),
+      vocabLevel: state.vocabLevel || "all",
+      levelTs: state.syncLog.levelTs || 0,
+      savedWords: Array.from(state.savedWords).sort(),
+      knownWords: Array.from(state.knownWords).sort(),
+      words,
+      notes
+    };
+  }
+
+  function mergeSyncPayloadIntoLocal(remote) {
+    if (!remote || typeof remote !== "object") {
+      return { changedLocal: false, remoteDiffers: true };
+    }
+    const local = buildLocalSyncPayload();
+    const mergedWords = { ...local.words };
+
+    // Normalize remote word map (also supports legacy plain savedWords/knownWords arrays)
+    const remoteWords = remote.words && typeof remote.words === "object" ? { ...remote.words } : {};
+    if (Array.isArray(remote.knownWords)) {
+      remote.knownWords.forEach((k) => {
+        if (!remoteWords[k]) remoteWords[k] = { status: "known", ts: Number(remote.updatedAt) || 2 };
+      });
+    }
+    if (Array.isArray(remote.savedWords)) {
+      remote.savedWords.forEach((k) => {
+        if (!remoteWords[k]) remoteWords[k] = { status: "saved", ts: Number(remote.updatedAt) || 2 };
+      });
+    }
+
+    const statusRank = { known: 3, saved: 2, none: 1 };
+    let changedLocal = false;
+
+    Object.entries(remoteWords).forEach(([k, rEntry]) => {
+      if (!rEntry || !rEntry.status) return;
+      const lEntry = mergedWords[k];
+      const rTs = Number(rEntry.ts) || 0;
+      const lTs = lEntry ? Number(lEntry.ts) || 0 : -1;
+      if (
+        !lEntry ||
+        rTs > lTs ||
+        (rTs === lTs && (statusRank[rEntry.status] || 0) > (statusRank[lEntry.status] || 0))
+      ) {
+        mergedWords[k] = { status: rEntry.status, ts: rTs };
+        changedLocal = true;
+      }
+    });
+
+    // Merge custom notes by newest timestamp
+    const mergedNotes = { ...local.notes };
+    const remoteNotes = remote.notes && typeof remote.notes === "object" ? remote.notes : {};
+    Object.entries(remoteNotes).forEach(([k, rNote]) => {
+      if (!rNote || typeof rNote !== "object") return;
+      const lNote = mergedNotes[k];
+      const rTs = Number(rNote.ts) || 0;
+      const lTs = lNote ? Number(lNote.ts) || 0 : -1;
+      if (!lNote || rTs > lTs) {
+        mergedNotes[k] = { meaning: String(rNote.meaning || ""), ts: rTs };
+        changedLocal = true;
+      }
+    });
+
+    // Merge English proficiency level by newest timestamp
+    const remoteLevelTs = Number(remote.levelTs) || 0;
+    if (remote.vocabLevel && remoteLevelTs > (local.levelTs || 0)) {
+      state.vocabLevel = remote.vocabLevel;
+      state.syncLog.levelTs = remoteLevelTs;
+      try {
+        localStorage.setItem(STORAGE_LEVEL_KEY, state.vocabLevel);
+      } catch {
+        // Ignore
+      }
+      if (el.vocabLevelSelect) {
+        el.vocabLevelSelect.value = state.vocabLevel;
+      }
+      changedLocal = true;
+    }
+
+    // Apply merged words & notes to live app state
+    const nextSaved = new Set();
+    const nextKnown = new Set();
+    Object.entries(mergedWords).forEach(([k, entry]) => {
+      if (entry.status === "known") nextKnown.add(k);
+      else if (entry.status === "saved") nextSaved.add(k);
+    });
+
+    const nextNotes = {};
+    const nextNotesTs = {};
+    Object.entries(mergedNotes).forEach(([k, entry]) => {
+      nextNotesTs[k] = entry.ts || 1;
+      if (entry.meaning && entry.meaning.trim()) {
+        nextNotes[k] = { meaning: entry.meaning.trim() };
+      }
+    });
+
+    state.savedWords = nextSaved;
+    state.knownWords = nextKnown;
+    state.customNotes = nextNotes;
+    state.syncLog.words = mergedWords;
+    state.syncLog.notesTs = nextNotesTs;
+
+    persistUserData();
+    saveSyncLog();
+    if (changedLocal) {
+      rebuildVocabulary({ updateUnderlines: true });
+    }
+    return { changedLocal };
+  }
+
+  function updateSyncStatusUi(message = null, tone = "") {
+    if (el.syncSavedCount) el.syncSavedCount.textContent = String(state.savedWords.size);
+    if (el.syncKnownCount) el.syncKnownCount.textContent = String(state.knownWords.size);
+    if (el.syncLevelText) {
+      const meta = (Core.VOCAB_LEVELS || []).find((l) => l.id === state.vocabLevel);
+      el.syncLevelText.textContent = meta ? meta.shortLabel : "全部生词";
+    }
+
+    const hasToken = Boolean((state.syncConfig?.token || "").trim());
+    if (el.syncStatusDot) {
+      el.syncStatusDot.className = "sync-dot";
+      if (state.isSyncing) el.syncStatusDot.classList.add("syncing");
+      else if (tone === "err") el.syncStatusDot.classList.add("error");
+      else if (hasToken && state.syncConfig?.lastSyncAt) el.syncStatusDot.classList.add("connected");
+    }
+
+    if (el.syncStatusBox && message !== null) {
+      el.syncStatusBox.textContent = message;
+      el.syncStatusBox.className = `sync-status-box${tone ? " " + tone : ""}`;
+    } else if (el.syncStatusBox && !el.syncStatusBox.dataset.customMsg) {
+      if (hasToken && state.syncConfig?.lastSyncAt) {
+        const dt = new Date(state.syncConfig.lastSyncAt).toLocaleString();
+        el.syncStatusBox.textContent = `已绑定私密 Gist（${state.syncConfig.gistId || "自动匹配"}）· 上次同步：${dt}`;
+        el.syncStatusBox.className = "sync-status-box ok";
+      } else if (hasToken) {
+        el.syncStatusBox.textContent = "已保存 Token，点击「立即合并同步」自动查找或创建私密 Gist。";
+        el.syncStatusBox.className = "sync-status-box";
+      } else {
+        el.syncStatusBox.textContent = "未配置 Token。填写 GitHub Token 后即可多端私密同步，或使用左下角 JSON 离线迁移。";
+        el.syncStatusBox.className = "sync-status-box";
+      }
+    }
+  }
+
+  async function githubApiRequest(path, token, { method = "GET", body = null } = {}) {
+    const res = await fetch(`https://api.github.com${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        ...(body ? { "Content-Type": "application/json" } : {})
+      },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const errJson = await res.json();
+        if (errJson?.message) detail = `${res.status}: ${errJson.message}`;
+      } catch {
+        // Ignore
+      }
+      throw new Error(detail);
+    }
+    return res.json();
+  }
+
+  async function syncWithGitHubGist({ silent = false } = {}) {
+    const token = (state.syncConfig?.token || "").trim();
+    if (!token) {
+      if (!silent) {
+        updateSyncStatusUi("请先填写 GitHub Personal Access Token（勾选 gist 权限）", "err");
+        showToast("请先填写 GitHub Token");
+      }
+      return false;
+    }
+    if (state.isSyncing) return false;
+
+    state.isSyncing = true;
+    updateSyncStatusUi("正在连接 GitHub Gist 拉取并合并生词本与熟词本…", "");
+
+    try {
+      let gistId = (state.syncConfig?.gistId || "").trim();
+      let remoteGist = null;
+
+      // Auto-discover existing EchoFrame private Gist if gistId is blank
+      if (!gistId) {
+        const list = await githubApiRequest("/gists?per_page=100", token);
+        const found = Array.isArray(list)
+          ? list.find((g) => g?.files && g.files[SYNC_GIST_FILENAME])
+          : null;
+        if (found && found.id) {
+          gistId = found.id;
+          state.syncConfig.gistId = gistId;
+          if (el.syncGistIdInput) el.syncGistIdInput.value = gistId;
+        }
+      }
+
+      if (gistId) {
+        try {
+          remoteGist = await githubApiRequest(`/gists/${encodeURIComponent(gistId)}`, token);
+        } catch (err) {
+          if (/404/.test(String(err?.message || ""))) {
+            gistId = "";
+            state.syncConfig.gistId = "";
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (remoteGist && remoteGist.files && remoteGist.files[SYNC_GIST_FILENAME]) {
+        const fileObj = remoteGist.files[SYNC_GIST_FILENAME];
+        let contentStr = fileObj.content || "";
+        if (fileObj.truncated && fileObj.raw_url) {
+          const rawRes = await fetch(fileObj.raw_url);
+          if (rawRes.ok) contentStr = await rawRes.text();
+        }
+        if (contentStr.trim()) {
+          try {
+            const remoteData = JSON.parse(contentStr);
+            mergeSyncPayloadIntoLocal(remoteData);
+          } catch {
+            // Ignore malformed remote JSON and overwrite with clean merged payload
+          }
+        }
+      }
+
+      const mergedPayload = buildLocalSyncPayload();
+      const serialized = JSON.stringify(mergedPayload, null, 2);
+
+      if (gistId) {
+        await githubApiRequest(`/gists/${encodeURIComponent(gistId)}`, token, {
+          method: "PATCH",
+          body: {
+            description: "EchoFrame Private Vocabulary Sync (Saved & Known Words)",
+            files: {
+              [SYNC_GIST_FILENAME]: { content: serialized }
+            }
+          }
+        });
+      } else {
+        const created = await githubApiRequest("/gists", token, {
+          method: "POST",
+          body: {
+            description: "EchoFrame Private Vocabulary Sync (Saved & Known Words)",
+            public: false,
+            files: {
+              [SYNC_GIST_FILENAME]: { content: serialized }
+            }
+          }
+        });
+        gistId = created.id;
+        state.syncConfig.gistId = gistId;
+        if (el.syncGistIdInput) el.syncGistIdInput.value = gistId;
+      }
+
+      state.syncConfig.lastSyncAt = Date.now();
+      state.isSyncing = false;
+      saveSyncConfig();
+
+      const dt = new Date(state.syncConfig.lastSyncAt).toLocaleTimeString();
+      updateSyncStatusUi(
+        `同步成功（${dt}）· 生词本 ${state.savedWords.size} 词 · 熟词本 ${state.knownWords.size} 词 · 私密 Gist: ${gistId.slice(0, 10)}…`,
+        "ok"
+      );
+      if (!silent) {
+        showToast(`云同步完成：生词 ${state.savedWords.size} · 熟词 ${state.knownWords.size}`);
+      }
+      return true;
+    } catch (err) {
+      state.isSyncing = false;
+      const errMsg = String(err?.message || "网络异常");
+      updateSyncStatusUi(`同步失败：${errMsg}（请检查 Token 是否勾选了 gist 权限及网络连通性）`, "err");
+      if (!silent) {
+        showToast(`云同步失败：${errMsg}`, 3800);
+      }
+      return false;
+    }
+  }
+
+  function exportSyncArchiveJson() {
+    const payload = buildLocalSyncPayload();
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = SYNC_GIST_FILENAME;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`已导出学习档案 JSON（生词 ${state.savedWords.size} · 熟词 ${state.knownWords.size}）`);
+  }
+
+  async function importSyncArchiveJson(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      mergeSyncPayloadIntoLocal(data);
+      updateSyncStatusUi(
+        `已从本地 JSON 合并：生词本 ${state.savedWords.size} 词 · 熟词本 ${state.knownWords.size} 词`,
+        "ok"
+      );
+      showToast(`导入合并成功：生词 ${state.savedWords.size} · 熟词 ${state.knownWords.size}`);
+      scheduleAutoSync();
+    } catch {
+      showToast("JSON 档案格式无效，请选择 EchoFrame 导出的 .json 文件", 3600);
+    }
+  }
 
   const AI_SUBTITLE_PROMPTS = {
     A: `请逐字听写这段视频/音频中的英文对话，并翻译成自然流畅的中文，严格按标准 SRT 双语字幕格式输出（用于英语精听软件 EchoFrame 导入）。
@@ -1441,7 +2029,8 @@ Jensen Huang: People distill my products every single day.
       state.customNotes,
       state.savedWords,
       state.knownWords,
-      state.vocabLevel
+      state.vocabLevel,
+      state.onlineDictCache
     );
     state.vocabKeySet = new Set();
     state.vocabList.forEach((v) => {
@@ -1801,7 +2390,7 @@ Jensen Huang: People distill my products every single day.
 
     // Pre-roll 120ms (clamped to cue start) so consonant attack isn't clipped
     const seekTime = Math.max(cue.start, wordObj.start - 0.12);
-    const dictHit = Core.lookupLexicon(wordObj.clean, state.customNotes);
+    const dictHit = Core.lookupLexicon(wordObj.clean, state.customNotes, state.onlineDictCache);
     const lookupKey = dictHit ? dictHit.lemma : wordObj.clean;
     state.selectedWordKey = lookupKey;
     const isMastered = Boolean(lookupKey && (state.knownWords.has(lookupKey) || state.knownWords.has(wordObj.clean)));
@@ -1816,6 +2405,7 @@ Jensen Huang: People distill my products every single day.
         pos: dictHit ? dictHit.pos : "word",
         meaning: dictHit ? dictHit.meaning : "",
         tag: dictHit ? (dictHit.tag || "") : "",
+        source: dictHit ? (dictHit.source || "") : "",
         inDict: Boolean(dictHit && dictHit.meaning),
         occurrences: [{
           cueId: cueIndex,
@@ -1841,6 +2431,10 @@ Jensen Huang: People distill my products every single day.
 
     if (!isMastered) {
       renderVocabSidebar(lookupKey);
+      // Automatically fetch online definition if local 30k dict + cache missed
+      if (lookupKey && (!dictHit || !dictHit.meaning)) {
+        lookupWordOnline(lookupKey, { silent: true, focusAfter: true });
+      }
     }
   }
 
@@ -2306,7 +2900,7 @@ Jensen Huang: People distill my products every single day.
   function buildStandaloneWordItem(wordKey) {
     const inCurrent = state.vocabList.find((v) => v.key === wordKey);
     if (inCurrent) return inCurrent;
-    const hit = Core.lookupLexicon(wordKey, state.customNotes);
+    const hit = Core.lookupLexicon(wordKey, state.customNotes, state.onlineDictCache);
     return {
       key: wordKey,
       word: wordKey,
@@ -2315,6 +2909,7 @@ Jensen Huang: People distill my products every single day.
       pos: hit ? hit.pos : "",
       meaning: hit ? hit.meaning : "",
       tag: hit ? (hit.tag || "") : "",
+      source: hit ? (hit.source || "") : "",
       inDict: Boolean(hit && hit.meaning),
       occurrences: [],
       cueIds: [],
@@ -2350,6 +2945,8 @@ Jensen Huang: People distill my products every single day.
     state.knownWords.add(wordKey);
     state.savedWords.delete(wordKey);
     persistUserData();
+    recordWordSyncState(wordKey, "known");
+    updateSyncStatusUi();
     rebuildVocabulary({ updateUnderlines: true });
     showToast(`已将 "${displayWord || wordKey}" 加入熟词本，后续不再展示`);
   }
@@ -2360,6 +2957,8 @@ Jensen Huang: People distill my products every single day.
       state.savedWords.add(wordKey);
     }
     persistUserData();
+    recordWordSyncState(wordKey, moveToSaved ? "saved" : "none");
+    updateSyncStatusUi();
     rebuildVocabulary({ updateUnderlines: true });
     showToast(
       moveToSaved
@@ -2409,7 +3008,60 @@ Jensen Huang: People distill my products every single day.
       } else if (state.vocabTab === "known") {
         emptyMsg = "熟词本还是空的。点击任意词卡上的“✓ 熟词”，以后该词将不再额外展示。";
       }
-      el.vocabScroll.innerHTML = `<div class="vocab-empty">${emptyMsg}</div>`;
+      const emptyBox = document.createElement("div");
+      emptyBox.className = "vocab-empty";
+      emptyBox.textContent = emptyMsg;
+      el.vocabScroll.appendChild(emptyBox);
+
+      // If user typed an English word in search box, allow instant 1-click online lookup!
+      const cleanQuery = Core.normalizeWord(q);
+      if (cleanQuery && /^[a-z][a-z'-]{1,36}$/i.test(cleanQuery)) {
+        const isPending = state.onlineLookupPending.has(cleanQuery);
+        const lookupBtn = document.createElement("button");
+        lookupBtn.type = "button";
+        lookupBtn.className = "btn btn-primary";
+        lookupBtn.style.width = "100%";
+        lookupBtn.style.marginTop = "8px";
+        lookupBtn.disabled = isPending;
+        lookupBtn.textContent = isPending ? `🔍 正在联网查询 “${cleanQuery}”…` : `🌐 联网查询 “${cleanQuery}”`;
+        lookupBtn.addEventListener("click", async () => {
+          const hit = Core.lookupLexicon(cleanQuery, state.customNotes, state.onlineDictCache);
+          if (hit && hit.meaning) {
+            if (!state.vocabList.some((v) => v.key === hit.lemma)) {
+              state.vocabList.unshift({
+                key: hit.lemma,
+                word: hit.lemma,
+                surface: cleanQuery,
+                ipa: hit.ipa || "",
+                pos: hit.pos || "",
+                meaning: hit.meaning,
+                tag: hit.tag || "",
+                source: hit.source || "",
+                inDict: true,
+                occurrences: [],
+                cueIds: [],
+                firstTime: state.currentTime || 0
+              });
+            }
+            if (state.vocabTab === "saved" || state.vocabTab === "known") {
+              state.vocabTab = "all";
+              el.vocabTabs.querySelectorAll(".vocab-tab").forEach((t) =>
+                t.classList.toggle("active", t.dataset.vocabTab === "all")
+              );
+            }
+            renderVocabSidebar(hit.lemma);
+            return;
+          }
+          if (state.vocabTab === "saved" || state.vocabTab === "known") {
+            state.vocabTab = "all";
+            el.vocabTabs.querySelectorAll(".vocab-tab").forEach((t) =>
+              t.classList.toggle("active", t.dataset.vocabTab === "all")
+            );
+          }
+          await lookupWordOnline(cleanQuery, { silent: false, focusAfter: true });
+        });
+        el.vocabScroll.appendChild(lookupBtn);
+      }
       return;
     }
 
@@ -2490,7 +3142,12 @@ Jensen Huang: People distill my products every single day.
       item.occurrences.find((o) => o.cueId === state.activeCueIndex) || item.occurrences[0] || null;
     const isStarred = state.savedWords.has(item.key);
     const customNote = state.customNotes[item.key]?.meaning;
-    const displayMeaning = customNote || item.meaning;
+    const cachedOnline = state.onlineDictCache[item.key];
+    const displayMeaning = customNote || item.meaning || cachedOnline?.meaning || "";
+    const displayIpa = item.ipa || cachedOnline?.ipa || "";
+    const displayPos = item.pos || cachedOnline?.pos || "";
+    const onlineSource = !customNote && (item.source || cachedOnline?.source || "");
+    const isLookingUpOnline = state.onlineLookupPending.has(item.key);
     const examBadgesHtml = formatExamTagBadge(item.tag);
 
     // Top line
@@ -2500,10 +3157,11 @@ Jensen Huang: People distill my products every single day.
       <div>
         <div class="vocab-word-line">
           <span class="vocab-word">${escapeHtml(item.word)}</span>
-          ${item.pos ? `<span class="vocab-pos">${escapeHtml(item.pos)}</span>` : ""}
+          ${displayPos ? `<span class="vocab-pos">${escapeHtml(displayPos)}</span>` : ""}
           ${examBadgesHtml}
+          ${onlineSource ? `<span class="vocab-source-pill">${escapeHtml(onlineSource)}</span>` : ""}
         </div>
-        ${item.ipa ? `<div class="vocab-ipa">${escapeHtml(item.ipa)}</div>` : ""}
+        ${displayIpa ? `<div class="vocab-ipa">${escapeHtml(displayIpa)}</div>` : ""}
       </div>
       ${
         bestOcc
@@ -2515,7 +3173,9 @@ Jensen Huang: People distill my products every single day.
     // Meaning / editable custom note
     const meaningEl = document.createElement("div");
     meaningEl.className = `vocab-meaning${displayMeaning ? "" : " empty"}`;
-    meaningEl.textContent = displayMeaning || "本地词库暂未收录，点击此处添加自定义释义…";
+    meaningEl.textContent =
+      displayMeaning ||
+      (isLookingUpOnline ? "🔍 正在联网查询在线词典…" : "本地词库暂未收录，可点下方「🌐 查词」或点击此处添加笔记…");
     meaningEl.title = "点击编辑或补充中文释义";
     meaningEl.style.cursor = "text";
     meaningEl.addEventListener("click", () => {
@@ -2536,6 +3196,7 @@ Jensen Huang: People distill my products every single day.
           delete state.customNotes[item.key];
         }
         persistUserData();
+        recordNoteSyncTs(item.key);
         renderVocabSidebar();
       };
 
@@ -2560,10 +3221,15 @@ Jensen Huang: People distill my products every single day.
     // Footer actions
     const actions = document.createElement("div");
     actions.className = "vocab-card-actions";
+    const onlineBtnHtml = !displayMeaning
+      ? `<button class="chip-btn online-btn" type="button" data-action="online-lookup" ${isLookingUpOnline ? "disabled" : ""} title="联网查询有道/在线词库并永久缓存">${isLookingUpOnline ? "🔍 查询中…" : "🌐 联网查词"}</button>`
+      : "";
+
     if (isKnownMode) {
       actions.innerHTML = `
         <div class="controls-group" style="gap:5px;">
           <button class="chip-btn" type="button" data-action="speak" title="朗读该词发音">🔊 发音</button>
+          ${onlineBtnHtml}
         </div>
         <div class="controls-group" style="gap:5px;">
           <button class="chip-btn" type="button" data-action="move-saved" title="移回生词本重点复习">☆ 转生词本</button>
@@ -2574,7 +3240,8 @@ Jensen Huang: People distill my products every single day.
       actions.innerHTML = `
         <div class="controls-group" style="gap:5px;">
           <button class="chip-btn" type="button" data-action="speak" title="朗读该词发音">🔊 发音</button>
-          ${bestOcc ? `<span style="font-size:11px;color:var(--text-muted);">出现 ${item.occurrences.length} 次</span>` : ""}
+          ${onlineBtnHtml}
+          ${bestOcc && !onlineBtnHtml ? `<span style="font-size:11px;color:var(--text-muted);">出现 ${item.occurrences.length} 次</span>` : ""}
         </div>
         <div class="controls-group" style="gap:5px;">
           <button class="chip-btn known-btn" type="button" data-action="know" title="标为已掌握熟词，后续不再额外展示">✓ 熟词</button>
@@ -2595,6 +3262,13 @@ Jensen Huang: People distill my products every single day.
     actions.querySelector('[data-action="speak"]').addEventListener("click", () => {
       speakText(item.word, 0.92, { isUserAction: true, fallbackOcc: bestOcc });
     });
+
+    const onlineLookupBtn = actions.querySelector('[data-action="online-lookup"]');
+    if (onlineLookupBtn) {
+      onlineLookupBtn.addEventListener("click", () => {
+        lookupWordOnline(item.key, { silent: false, focusAfter: true });
+      });
+    }
 
     const knowBtn = actions.querySelector('[data-action="know"]');
     if (knowBtn) {
@@ -2620,13 +3294,16 @@ Jensen Huang: People distill my products every single day.
     const starBtn = actions.querySelector('[data-action="star"]');
     if (starBtn) {
       starBtn.addEventListener("click", () => {
-        if (state.savedWords.has(item.key)) {
-          state.savedWords.delete(item.key);
-        } else {
+        const nowStarred = !state.savedWords.has(item.key);
+        if (nowStarred) {
           state.savedWords.add(item.key);
           state.knownWords.delete(item.key);
+        } else {
+          state.savedWords.delete(item.key);
         }
         persistUserData();
+        recordWordSyncState(item.key, nowStarred ? "saved" : "none");
+        updateSyncStatusUi();
         renderVocabSidebar();
       });
     }
@@ -3236,9 +3913,12 @@ Jensen Huang: People distill my products every single day.
           state.customNotes,
           state.savedWords,
           state.knownWords,
-          "all"
+          "all",
+          state.onlineDictCache
         ).length;
         rebuildVocabulary({ updateUnderlines: true });
+        recordLevelSyncTs();
+        updateSyncStatusUi();
         const keptCount = state.vocabList.length;
         const hiddenCount = Math.max(0, unfilteredCount - keptCount);
         const levelMeta = (Core.VOCAB_LEVELS || []).find((l) => l.id === state.vocabLevel);
@@ -3609,10 +4289,70 @@ Jensen Huang: People distill my products every single day.
       showToast(`已保存为课程并加载：${nextTitle}`);
     });
 
+    // GitHub Gist Private Sync Modal controls
+    if (el.openSyncBtn && el.syncModal) {
+      el.openSyncBtn.addEventListener("click", () => {
+        if (el.syncTokenInput) el.syncTokenInput.value = state.syncConfig?.token || "";
+        if (el.syncGistIdInput) el.syncGistIdInput.value = state.syncConfig?.gistId || "";
+        if (el.syncAutoToggle) el.syncAutoToggle.checked = state.syncConfig?.autoSync !== false;
+        updateSyncStatusUi();
+        el.syncModal.classList.remove("hidden");
+      });
+    }
+    if (el.closeSyncBtn && el.syncModal) {
+      el.closeSyncBtn.addEventListener("click", () => el.syncModal.classList.add("hidden"));
+    }
+    if (el.openGithubTokenHelpBtn) {
+      el.openGithubTokenHelpBtn.addEventListener("click", () => {
+        const url = "https://github.com/settings/tokens/new?scopes=gist&description=EchoFrame+Vocab+Sync";
+        if (window.echoframeDesktop?.openExternal) {
+          window.echoframeDesktop.openExternal(url);
+        } else {
+          window.open(url, "_blank", "noopener,noreferrer");
+        }
+      });
+    }
+
+    const captureSyncFormToConfig = () => {
+      state.syncConfig = {
+        ...(state.syncConfig || {}),
+        token: (el.syncTokenInput?.value || "").trim(),
+        gistId: (el.syncGistIdInput?.value || "").trim(),
+        autoSync: el.syncAutoToggle ? Boolean(el.syncAutoToggle.checked) : true
+      };
+      saveSyncConfig();
+    };
+
+    if (el.saveSyncConfigBtn) {
+      el.saveSyncConfigBtn.addEventListener("click", () => {
+        captureSyncFormToConfig();
+        showToast("云同步配置已保存在本地");
+      });
+    }
+    if (el.syncNowBtn) {
+      el.syncNowBtn.addEventListener("click", async () => {
+        captureSyncFormToConfig();
+        await syncWithGitHubGist({ silent: false });
+      });
+    }
+    if (el.exportSyncJsonBtn) {
+      el.exportSyncJsonBtn.addEventListener("click", exportSyncArchiveJson);
+    }
+    if (el.importSyncJsonBtn && el.importSyncJsonInput) {
+      el.importSyncJsonBtn.addEventListener("click", () => {
+        el.importSyncJsonInput.value = "";
+        el.importSyncJsonInput.click();
+      });
+      el.importSyncJsonInput.addEventListener("change", () => {
+        const f = el.importSyncJsonInput.files?.[0];
+        if (f) importSyncArchiveJson(f);
+      });
+    }
+
     el.openHelpBtn.addEventListener("click", () => el.helpModal.classList.remove("hidden"));
     el.closeHelpBtn.addEventListener("click", () => el.helpModal.classList.add("hidden"));
 
-    [el.uploadModal, el.coursesModal, el.helpModal].filter(Boolean).forEach((modal) => {
+    [el.uploadModal, el.coursesModal, el.syncModal, el.helpModal].filter(Boolean).forEach((modal) => {
       modal.addEventListener("click", (e) => {
         if (e.target === modal) modal.classList.add("hidden");
       });
@@ -3709,8 +4449,14 @@ Jensen Huang: People distill my products every single day.
   hydrateLastProgressSnapshot();
   initTimelineScrubbing();
   initMaskBarInteractions();
+  initSleekScrollbars();
   bindEvents();
   bindNativeMediaListeners();
+  updateSyncStatusUi();
   renderCoursesUI();
-  bootstrapDefaultProject();
+  bootstrapDefaultProject().then(() => {
+    if (state.syncConfig?.token && state.syncConfig.autoSync !== false) {
+      setTimeout(() => syncWithGitHubGist({ silent: true }), 1500);
+    }
+  });
 })();

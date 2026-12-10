@@ -16,12 +16,20 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 @CapacitorPlugin(name = "EchoFrameAudio")
@@ -563,6 +571,215 @@ public class EchoFrameAudioPlugin extends Plugin {
             }
         }
         call.resolve();
+    }
+
+    private String fetchHttpText(String urlStr) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) URI.create(urlStr).toURL().openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5500);
+            conn.setReadTimeout(5500);
+            conn.setRequestProperty("User-Agent", "EchoFrame/0.4.0");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                return null;
+            }
+            try (InputStream in = conn.getInputStream();
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line);
+                }
+                return sb.toString();
+            }
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    @PluginMethod
+    public void lookupOnlineWord(PluginCall call) {
+        final String rawWord = call.getString("word", "");
+        final String clean = rawWord == null
+            ? ""
+            : rawWord.trim().toLowerCase(Locale.US).replaceAll("^[^a-z]+|[^a-z'-]+$", "");
+        if (clean.isEmpty()) {
+            JSObject empty = new JSObject();
+            empty.put("found", false);
+            call.resolve(empty);
+            return;
+        }
+
+        new Thread(() -> {
+            String ipa = "";
+            String pos = "";
+            String meaning = "";
+            String source = "";
+
+            try {
+                String encoded = URLEncoder.encode(clean, "UTF-8");
+
+                // 1. Youdao jsonapi_s (rich Chinese meanings + IPA + web translations)
+                String ydRaw = fetchHttpText(
+                    "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=" + encoded
+                );
+                if (ydRaw != null && !ydRaw.isEmpty()) {
+                    JSONObject yd = new JSONObject(ydRaw);
+                    JSONObject simple = yd.optJSONObject("simple");
+                    JSONArray simpleWords = simple != null ? simple.optJSONArray("word") : null;
+                    JSONObject simpleW0 = (simpleWords != null && simpleWords.length() > 0)
+                        ? simpleWords.optJSONObject(0)
+                        : null;
+
+                    JSONObject ec = yd.optJSONObject("ec");
+                    JSONObject ecWord = null;
+                    if (ec != null) {
+                        Object rawEcWord = ec.opt("word");
+                        if (rawEcWord instanceof JSONObject) {
+                            ecWord = (JSONObject) rawEcWord;
+                        } else if (rawEcWord instanceof JSONArray && ((JSONArray) rawEcWord).length() > 0) {
+                            ecWord = ((JSONArray) rawEcWord).optJSONObject(0);
+                        }
+                    }
+
+                    String rawPhone = "";
+                    if (ecWord != null) {
+                        rawPhone = ecWord.optString("usphone", "");
+                        if (rawPhone.isEmpty()) rawPhone = ecWord.optString("ukphone", "");
+                    }
+                    if (rawPhone.isEmpty() && simpleW0 != null) {
+                        rawPhone = simpleW0.optString("usphone", "");
+                        if (rawPhone.isEmpty()) rawPhone = simpleW0.optString("ukphone", "");
+                    }
+                    if (!rawPhone.isEmpty()) {
+                        ipa = "/" + rawPhone + "/";
+                    }
+
+                    if (ecWord != null) {
+                        JSONArray trs = ecWord.optJSONArray("trs");
+                        if (trs != null) {
+                            List<String> parts = new ArrayList<>();
+                            for (int i = 0; i < trs.length() && parts.size() < 3; i++) {
+                                JSONObject item = trs.optJSONObject(i);
+                                if (item == null) continue;
+                                String tran = item.optString("tran", "").trim();
+                                String p = item.optString("pos", "").trim();
+                                if (!tran.isEmpty()) {
+                                    if (pos.isEmpty() && !p.isEmpty()) pos = p;
+                                    parts.add(!p.isEmpty() ? (p + " " + tran) : tran);
+                                }
+                            }
+                            if (!parts.isEmpty()) {
+                                meaning = String.join("；", parts);
+                                source = "有道在线词典";
+                            }
+                        }
+                    }
+
+                    if (meaning.isEmpty()) {
+                        JSONObject webTrans = yd.optJSONObject("web_trans");
+                        JSONArray webArr = webTrans != null ? webTrans.optJSONArray("web-translation") : null;
+                        JSONObject wt0 = (webArr != null && webArr.length() > 0) ? webArr.optJSONObject(0) : null;
+                        JSONArray trans = wt0 != null ? wt0.optJSONArray("trans") : null;
+                        if (trans != null) {
+                            List<String> webVals = new ArrayList<>();
+                            for (int i = 0; i < trans.length() && webVals.size() < 3; i++) {
+                                JSONObject tObj = trans.optJSONObject(i);
+                                if (tObj == null) continue;
+                                String v = tObj.optString("value", "").trim();
+                                if (!v.isEmpty()) webVals.add(v);
+                            }
+                            if (!webVals.isEmpty()) {
+                                meaning = String.join("；", webVals);
+                                source = "有道网络释义";
+                            }
+                        }
+                    }
+                }
+
+                // 2. Youdao suggest fallback (derived stems like hyperscaler -> hyperscale)
+                if (meaning.isEmpty()) {
+                    String sugRaw = fetchHttpText(
+                        "https://dict.youdao.com/suggest?num=3&ver=3.0&doctype=json&cache=false&le=en&q=" + encoded
+                    );
+                    if (sugRaw != null && !sugRaw.isEmpty()) {
+                        JSONObject sug = new JSONObject(sugRaw);
+                        JSONObject data = sug.optJSONObject("data");
+                        JSONArray entries = data != null ? data.optJSONArray("entries") : null;
+                        if (entries != null && entries.length() > 0) {
+                            JSONObject e0 = entries.optJSONObject(0);
+                            if (e0 != null) {
+                                String exp = e0.optString("explain", "").trim();
+                                if (!exp.isEmpty()) {
+                                    meaning = exp;
+                                    source = "有道在线词典";
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Free Dictionary API fallback (for English meaning and/or missing IPA)
+                if (meaning.isEmpty() || ipa.isEmpty()) {
+                    String fdRaw = fetchHttpText(
+                        "https://api.dictionaryapi.dev/api/v2/entries/en/" + encoded
+                    );
+                    if (fdRaw != null && fdRaw.trim().startsWith("[")) {
+                        JSONArray arr = new JSONArray(fdRaw);
+                        JSONObject first = arr.length() > 0 ? arr.optJSONObject(0) : null;
+                        if (first != null) {
+                            if (ipa.isEmpty()) {
+                                String ph = first.optString("phonetic", "").trim();
+                                if (ph.isEmpty()) {
+                                    JSONArray phs = first.optJSONArray("phonetics");
+                                    if (phs != null) {
+                                        for (int i = 0; i < phs.length(); i++) {
+                                            JSONObject pObj = phs.optJSONObject(i);
+                                            if (pObj != null && !pObj.optString("text", "").trim().isEmpty()) {
+                                                ph = pObj.optString("text", "").trim();
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!ph.isEmpty()) {
+                                    ipa = ph.startsWith("/") ? ph : ("/" + ph + "/");
+                                }
+                            }
+                            if (meaning.isEmpty()) {
+                                JSONArray meanings = first.optJSONArray("meanings");
+                                JSONObject m0 = (meanings != null && meanings.length() > 0) ? meanings.optJSONObject(0) : null;
+                                JSONArray defs = m0 != null ? m0.optJSONArray("definitions") : null;
+                                JSONObject d0 = (defs != null && defs.length() > 0) ? defs.optJSONObject(0) : null;
+                                String def = d0 != null ? d0.optString("definition", "").trim() : "";
+                                if (!def.isEmpty()) {
+                                    if (pos.isEmpty()) pos = m0.optString("partOfSpeech", "").trim();
+                                    meaning = def;
+                                    source = "Free Dictionary";
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Best-effort online lookup
+            }
+
+            JSObject ret = new JSObject();
+            ret.put("found", !meaning.isEmpty());
+            ret.put("word", clean);
+            ret.put("ipa", ipa);
+            ret.put("pos", pos);
+            ret.put("meaning", meaning);
+            ret.put("source", source);
+            call.resolve(ret);
+        }).start();
     }
 
     @Override

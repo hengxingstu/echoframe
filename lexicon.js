@@ -278,7 +278,7 @@ window.EchoFrameCore = (() => {
     return raw.toLowerCase().replace(/^[^a-z]+|[^a-z'-]+$/gi, "");
   }
 
-  function lookupLexicon(rawWord, customNotes = {}) {
+  function lookupLexicon(rawWord, customNotes = {}, onlineCache = {}) {
     ensureCoreDictLoaded();
     const clean = normalizeWord(rawWord);
     if (!clean) return null;
@@ -324,19 +324,41 @@ window.EchoFrameCore = (() => {
     const baseHit = exactOrLemma();
     const resolvedKey = baseHit ? baseHit.lemma : clean;
     const custom = customNotes[resolvedKey] || customNotes[clean];
+    const cachedOnline = onlineCache[resolvedKey] || onlineCache[clean];
     if (custom) {
       return {
         lemma: resolvedKey,
-        ipa: custom.ipa || (baseHit && baseHit.ipa) || "",
-        pos: custom.pos || (baseHit && baseHit.pos) || "note",
-        meaning: custom.meaning || (baseHit && baseHit.meaning) || "",
+        ipa: custom.ipa || (baseHit && baseHit.ipa) || (cachedOnline && cachedOnline.ipa) || "",
+        pos: custom.pos || (baseHit && baseHit.pos) || (cachedOnline && cachedOnline.pos) || "note",
+        meaning: custom.meaning || (baseHit && baseHit.meaning) || (cachedOnline && cachedOnline.meaning) || "",
         tag: (baseHit && baseHit.tag) || "",
+        source: (cachedOnline && cachedOnline.source) || "",
         isCustom: true,
         inDict: true
       };
     }
 
-    return baseHit;
+    if (baseHit) {
+      if (!baseHit.ipa && cachedOnline && cachedOnline.ipa) {
+        return { ...baseHit, ipa: cachedOnline.ipa };
+      }
+      return baseHit;
+    }
+
+    if (cachedOnline && cachedOnline.meaning) {
+      return {
+        lemma: clean,
+        ipa: cachedOnline.ipa || "",
+        pos: cachedOnline.pos || "",
+        meaning: cachedOnline.meaning,
+        tag: "",
+        source: cachedOnline.source || "在线词典",
+        isOnlineCache: true,
+        inDict: true
+      };
+    }
+
+    return null;
   }
 
   /**
@@ -660,7 +682,8 @@ window.EchoFrameCore = (() => {
     customNotes = {},
     savedWordsSet = new Set(),
     knownWordsSet = new Set(),
-    vocabLevel = "all"
+    vocabLevel = "all",
+    onlineCache = {}
   ) {
     const entries = new Map();
 
@@ -671,7 +694,7 @@ window.EchoFrameCore = (() => {
         if (STOP_WORDS.has(clean)) return;
         if (knownWordsSet.has(clean)) return;
 
-        const dictHit = lookupLexicon(clean, customNotes);
+        const dictHit = lookupLexicon(clean, customNotes, onlineCache);
         const key = dictHit ? dictHit.lemma : clean;
         if (knownWordsSet.has(key)) return;
 
@@ -705,6 +728,7 @@ window.EchoFrameCore = (() => {
             pos: dictHit ? dictHit.pos : "vocab",
             meaning: dictHit ? dictHit.meaning : "",
             tag: dictHit ? (dictHit.tag || "") : "",
+            source: dictHit ? (dictHit.source || "") : "",
             inDict: Boolean(dictHit && dictHit.meaning),
             occurrences: [occurrence],
             cueIds: new Set([cueIndex]),

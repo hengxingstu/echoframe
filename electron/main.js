@@ -342,6 +342,119 @@ ipcMain.handle("desktop:clearLastSession", () => {
   return true;
 });
 
+async function fetchJsonWithTimeout(url, timeoutMs = 5500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { "User-Agent": "EchoFrame/0.4.0" }
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchOnlineWordDefinition(rawWord) {
+  const clean = String(rawWord || "").trim().toLowerCase().replace(/^[^a-z]+|[^a-z'-]+$/gi, "");
+  if (!clean) return { found: false };
+
+  let ipa = "";
+  let pos = "";
+  let meaning = "";
+  let source = "";
+
+  // 1. Youdao jsonapi_s (rich Chinese meanings + IPA + web translations)
+  const yd = await fetchJsonWithTimeout(
+    `https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=${encodeURIComponent(clean)}`
+  );
+  if (yd) {
+    const simpleWord = yd.simple?.word?.[0] || {};
+    const ecWord = Array.isArray(yd.ec?.word) ? yd.ec.word[0] : (yd.ec?.word || {});
+    const rawPhone = ecWord.usphone || ecWord.ukphone || simpleWord.usphone || simpleWord.ukphone || "";
+    if (rawPhone) ipa = `/${rawPhone}/`;
+
+    const trs = Array.isArray(ecWord.trs) ? ecWord.trs : [];
+    const parts = [];
+    for (const item of trs) {
+      if (item && typeof item.tran === "string" && item.tran.trim()) {
+        if (!pos && item.pos) pos = String(item.pos).trim();
+        parts.push(item.pos ? `${item.pos} ${item.tran.trim()}` : item.tran.trim());
+      } else if (item?.tr?.[0]?.l?.i?.[0]) {
+        parts.push(String(item.tr[0].l.i[0]).trim());
+      }
+      if (parts.length >= 3) break;
+    }
+    if (parts.length) {
+      meaning = parts.join("；");
+      source = "有道在线词典";
+    } else {
+      // Fallback to Youdao web translations for tech / finance / slang words
+      const webList = yd.web_trans?.["web-translation"]?.[0]?.trans || [];
+      const webVals = webList
+        .map((t) => String(t?.value || "").trim())
+        .filter(Boolean)
+        .slice(0, 3);
+      if (webVals.length) {
+        meaning = webVals.join("；");
+        source = "有道网络释义";
+      }
+    }
+  }
+
+  // 2. Youdao suggest fallback (catches derived stems like hyperscaler -> hyperscale)
+  if (!meaning) {
+    const sug = await fetchJsonWithTimeout(
+      `https://dict.youdao.com/suggest?num=3&ver=3.0&doctype=json&cache=false&le=en&q=${encodeURIComponent(clean)}`
+    );
+    const entry = sug?.data?.entries?.[0];
+    if (entry && entry.explain) {
+      meaning = String(entry.explain).trim();
+      source = "有道在线词典";
+    }
+  }
+
+  // 3. Free Dictionary API fallback (for English meaning and/or missing IPA)
+  if (!meaning || !ipa) {
+    const fd = await fetchJsonWithTimeout(
+      `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(clean)}`
+    );
+    const first = Array.isArray(fd) ? fd[0] : null;
+    if (first) {
+      if (!ipa) {
+        const ph = first.phonetic || (first.phonetics || []).find((p) => p?.text)?.text || "";
+        if (ph) ipa = ph.startsWith("/") ? ph : `/${ph}/`;
+      }
+      if (!meaning) {
+        const m0 = first.meanings?.[0];
+        const def = m0?.definitions?.[0]?.definition;
+        if (def) {
+          pos = pos || m0.partOfSpeech || "";
+          meaning = def;
+          source = "Free Dictionary";
+        }
+      }
+    }
+  }
+
+  return {
+    found: Boolean(meaning),
+    word: clean,
+    ipa,
+    pos,
+    meaning,
+    source
+  };
+}
+
+ipcMain.handle("desktop:lookupOnlineWord", async (_event, word) => {
+  return fetchOnlineWordDefinition(word);
+});
+
 ipcMain.handle("desktop:openExternal", (_event, url) => {
   if (typeof url === "string" && /^https?:\/\//i.test(url)) {
     return shell.openExternal(url);

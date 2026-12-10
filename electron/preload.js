@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld("echoframeDesktop", {
   openSubtitleFile: () => ipcRenderer.invoke("desktop:openSubtitleFile"),
   saveSessionProgress: (payload) => ipcRenderer.invoke("desktop:saveSessionProgress", payload),
   clearLastSession: () => ipcRenderer.invoke("desktop:clearLastSession"),
+  lookupOnlineWord: (word) => ipcRenderer.invoke("desktop:lookupOnlineWord", word),
+  openExternal: (url) => ipcRenderer.invoke("desktop:openExternal", url),
   getPathForFile: (file) => {
     try {
       return webUtils.getPathForFile(file);
