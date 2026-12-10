@@ -1,7 +1,7 @@
 {
   "name": "echoframe",
   "productName": "EchoFrame",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "EchoFrame (回声帧) — Sentence & word-level interactive bilingual video language learning app for Desktop (Electron) & Android (Capacitor).",
   "main": "electron/main.js",
   "author": "EchoFrame Contributors",
@@ -46,6 +46,7 @@
     "files": [
       "index.html",
       "styles.css",
+      "dict-core.js",
       "lexicon.js",
       "demo-data.js",
       "jensen-demo.mp4",

@@ -203,51 +203,140 @@ window.EchoFrameCore = (() => {
     challenge: { ipa: "/ˈtʃæl.ɪndʒ/", pos: "n./v.", meaning: "挑战" }
   };
 
+  // Lazy-parsed 30,000-word offline ECDICT core dictionary + 26,372 inflection lemma map
+  let coreDictMap = null;
+  let coreLemmaMap = null;
+
+  function ensureCoreDictLoaded() {
+    if (coreDictMap !== null) return;
+    coreDictMap = new Map();
+    coreLemmaMap = new Map();
+
+    const rawDict = typeof window !== "undefined" ? window.ECHOFRAME_DICT_RAW : "";
+    if (rawDict && typeof rawDict === "string") {
+      const lines = rawDict.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line) continue;
+        const p1 = line.indexOf("\t");
+        if (p1 === -1) continue;
+        const p2 = line.indexOf("\t", p1 + 1);
+        const p3 = p2 === -1 ? -1 : line.indexOf("\t", p2 + 1);
+        const word = line.slice(0, p1);
+        const ipaRaw = p2 === -1 ? "" : line.slice(p1 + 1, p2);
+        const meaning = p2 === -1 ? "" : (p3 === -1 ? line.slice(p2 + 1) : line.slice(p2 + 1, p3));
+        const tag = p3 === -1 ? "" : line.slice(p3 + 1);
+        coreDictMap.set(word, { ipaRaw, meaning, tag });
+      }
+    }
+
+    const rawLemma = typeof window !== "undefined" ? window.ECHOFRAME_LEMMA_RAW : "";
+    if (rawLemma && typeof rawLemma === "string") {
+      const lines = rawLemma.split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const tab = line.indexOf("\t");
+        if (tab > 0) {
+          coreLemmaMap.set(line.slice(0, tab), line.slice(tab + 1));
+        }
+      }
+    }
+  }
+
+  function formatCoreDictEntry(lemma, rawEntry) {
+    const ipa = rawEntry.ipaRaw ? `/${rawEntry.ipaRaw}/` : "";
+    const posMatch = rawEntry.meaning.match(/^([a-z]{1,4}\.)\s*/);
+    const pos = posMatch ? posMatch[1] : "";
+    return {
+      lemma,
+      ipa,
+      pos,
+      meaning: rawEntry.meaning,
+      tag: rawEntry.tag || "",
+      inDict: true
+    };
+  }
+
+  function lookupExactDict(word) {
+    if (OFFLINE_LEXICON[word]) {
+      const base = OFFLINE_LEXICON[word];
+      const coreExtra = coreDictMap ? coreDictMap.get(word) : null;
+      return {
+        lemma: word,
+        ...base,
+        tag: (coreExtra && coreExtra.tag) || "",
+        inDict: true
+      };
+    }
+    if (coreDictMap && coreDictMap.has(word)) {
+      return formatCoreDictEntry(word, coreDictMap.get(word));
+    }
+    return null;
+  }
+
   function normalizeWord(raw) {
     return raw.toLowerCase().replace(/^[^a-z]+|[^a-z'-]+$/gi, "");
   }
 
   function lookupLexicon(rawWord, customNotes = {}) {
+    ensureCoreDictLoaded();
     const clean = normalizeWord(rawWord);
     if (!clean) return null;
 
-    if (customNotes[clean]) {
-      const base = OFFLINE_LEXICON[clean] || {};
+    const exactOrLemma = () => {
+      const direct = lookupExactDict(clean);
+      if (direct) return direct;
+
+      if (coreLemmaMap && coreLemmaMap.has(clean)) {
+        const lem = coreLemmaMap.get(clean);
+        const hit = lookupExactDict(lem);
+        if (hit) return hit;
+      }
+
+      // Deterministic English inflection suffix fallback
+      const candidates = [];
+      if (clean.endsWith("ies") && clean.length > 4) candidates.push(clean.slice(0, -3) + "y");
+      if (clean.endsWith("es") && clean.length > 4) candidates.push(clean.slice(0, -2));
+      if (clean.endsWith("s") && clean.length > 3) candidates.push(clean.slice(0, -1));
+      if (clean.endsWith("ing") && clean.length > 5) {
+        candidates.push(clean.slice(0, -3));
+        candidates.push(clean.slice(0, -3) + "e");
+        if (clean.length > 6 && clean[clean.length - 4] === clean[clean.length - 5]) {
+          candidates.push(clean.slice(0, -4));
+        }
+      }
+      if (clean.endsWith("ed") && clean.length > 4) {
+        candidates.push(clean.slice(0, -2));
+        candidates.push(clean.slice(0, -1));
+        if (clean.length > 5 && clean[clean.length - 3] === clean[clean.length - 4]) {
+          candidates.push(clean.slice(0, -3));
+        }
+      }
+      if (clean.endsWith("ly") && clean.length > 4) candidates.push(clean.slice(0, -2));
+
+      for (const c of candidates) {
+        const hit = lookupExactDict(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const baseHit = exactOrLemma();
+    const resolvedKey = baseHit ? baseHit.lemma : clean;
+    const custom = customNotes[resolvedKey] || customNotes[clean];
+    if (custom) {
       return {
-        lemma: clean,
-        ipa: customNotes[clean].ipa || base.ipa || "",
-        pos: customNotes[clean].pos || base.pos || "note",
-        meaning: customNotes[clean].meaning || base.meaning || "",
+        lemma: resolvedKey,
+        ipa: custom.ipa || (baseHit && baseHit.ipa) || "",
+        pos: custom.pos || (baseHit && baseHit.pos) || "note",
+        meaning: custom.meaning || (baseHit && baseHit.meaning) || "",
+        tag: (baseHit && baseHit.tag) || "",
         isCustom: true,
         inDict: true
       };
     }
 
-    if (OFFLINE_LEXICON[clean]) {
-      return { lemma: clean, ...OFFLINE_LEXICON[clean], inDict: true };
-    }
-
-    // Simple deterministic English inflection fallback (zero AI)
-    const candidates = [];
-    if (clean.endsWith("ies") && clean.length > 4) candidates.push(clean.slice(0, -3) + "y");
-    if (clean.endsWith("es") && clean.length > 4) candidates.push(clean.slice(0, -2));
-    if (clean.endsWith("s") && clean.length > 3) candidates.push(clean.slice(0, -1));
-    if (clean.endsWith("ing") && clean.length > 5) {
-      candidates.push(clean.slice(0, -3));
-      candidates.push(clean.slice(0, -3) + "e");
-    }
-    if (clean.endsWith("ed") && clean.length > 4) {
-      candidates.push(clean.slice(0, -2));
-      candidates.push(clean.slice(0, -1));
-    }
-    if (clean.endsWith("ly") && clean.length > 4) candidates.push(clean.slice(0, -2));
-
-    for (const c of candidates) {
-      if (OFFLINE_LEXICON[c]) {
-        return { lemma: c, ...OFFLINE_LEXICON[c], inDict: true };
-      }
-    }
-    return null;
+    return baseHit;
   }
 
   /**
@@ -484,9 +573,9 @@ window.EchoFrameCore = (() => {
 
   /**
    * Extract contextual vocabulary list from cues using local offline lexicon & frequency filter.
-   * Zero AI required.
+   * Excludes any word marked in knownWordsSet (熟词本). Zero AI required.
    */
-  function extractVocabulary(cues, customNotes = {}, savedWordsSet = new Set()) {
+  function extractVocabulary(cues, customNotes = {}, savedWordsSet = new Set(), knownWordsSet = new Set()) {
     const entries = new Map();
 
     cues.forEach((cue, cueIndex) => {
@@ -494,15 +583,18 @@ window.EchoFrameCore = (() => {
         const clean = w.clean;
         if (!clean || clean.length < 3) return;
         if (STOP_WORDS.has(clean)) return;
+        if (knownWordsSet.has(clean)) return;
 
         const dictHit = lookupLexicon(clean, customNotes);
-        const isSaved = savedWordsSet.has(clean);
+        const key = dictHit ? dictHit.lemma : clean;
+        if (knownWordsSet.has(key)) return;
+
+        const isSaved = savedWordsSet.has(key) || savedWordsSet.has(clean);
         // Include if in offline lexicon, saved by user, or a notable 7+ letter word
         const isNotableUnknown = !dictHit && clean.length >= 7 && !/^[A-Z]/.test(w.text);
 
         if (!dictHit && !isSaved && !isNotableUnknown) return;
 
-        const key = dictHit ? dictHit.lemma : clean;
         const occurrence = {
           cueId: cueIndex,
           wordIndex: w.index,
@@ -520,6 +612,7 @@ window.EchoFrameCore = (() => {
             ipa: dictHit ? dictHit.ipa : "",
             pos: dictHit ? dictHit.pos : "vocab",
             meaning: dictHit ? dictHit.meaning : "",
+            tag: dictHit ? (dictHit.tag || "") : "",
             inDict: Boolean(dictHit && dictHit.meaning),
             occurrences: [occurrence],
             cueIds: new Set([cueIndex]),

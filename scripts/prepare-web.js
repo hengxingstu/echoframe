@@ -6,6 +6,7 @@ const outDir = path.join(root, "www");
 const webFiles = [
   "index.html",
   "styles.css",
+  "dict-core.js",
   "lexicon.js",
   "demo-data.js",
   "jensen-demo.mp4",

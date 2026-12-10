@@ -9,6 +9,7 @@
   const Demo = window.EchoFrameDemo;
 
   const STORAGE_SAVED_KEY = "echoframe_saved_words_v1";
+  const STORAGE_KNOWN_KEY = "echoframe_known_words_v1";
   const STORAGE_NOTES_KEY = "echoframe_custom_notes_v1";
   const STORAGE_THEME_KEY = "echoframe_theme_v1";
   const STORAGE_COURSES_KEY = "echoframe_courses_meta_v1";
@@ -39,9 +40,11 @@
     maskPeeking: false,
     demoVoiceEnabled: true,
     demoHardSub: false,
-    vocabTab: "context", // context | all | saved
+    vocabTab: "context", // context | all | saved | known
     vocabQuery: "",
+    vocabRenderLimit: 120,
     savedWords: loadJsonSet(STORAGE_SAVED_KEY),
+    knownWords: loadJsonSet(STORAGE_KNOWN_KEY),
     customNotes: loadJsonObj(STORAGE_NOTES_KEY),
     courses: loadJsonArray(STORAGE_COURSES_KEY),
     activeCourseId: null,
@@ -772,6 +775,7 @@ Jensen Huang: People distill my products every single day.
   function persistUserData() {
     try {
       localStorage.setItem(STORAGE_SAVED_KEY, JSON.stringify(Array.from(state.savedWords)));
+      localStorage.setItem(STORAGE_KNOWN_KEY, JSON.stringify(Array.from(state.knownWords)));
       localStorage.setItem(STORAGE_NOTES_KEY, JSON.stringify(state.customNotes));
     } catch {
       // Ignore storage quota errors
@@ -1011,13 +1015,27 @@ Jensen Huang: People distill my products every single day.
     drawDemoCanvas();
   }
 
-  function rebuildVocabulary() {
-    state.vocabList = Core.extractVocabulary(state.cues, state.customNotes, state.savedWords);
+  function refreshVocabUnderlines() {
+    el.transcriptList.querySelectorAll(".word-token").forEach((node) => {
+      const clean = Core.normalizeWord(node.textContent || "");
+      node.classList.toggle("is-vocab", Boolean(clean && state.vocabKeySet.has(clean)));
+    });
+    el.overlayEn.querySelectorAll(".overlay-word").forEach((node) => {
+      const clean = Core.normalizeWord(node.textContent || "");
+      node.classList.toggle("is-vocab", Boolean(clean && state.vocabKeySet.has(clean)));
+    });
+  }
+
+  function rebuildVocabulary({ updateUnderlines = false } = {}) {
+    state.vocabList = Core.extractVocabulary(state.cues, state.customNotes, state.savedWords, state.knownWords);
     state.vocabKeySet = new Set();
     state.vocabList.forEach((v) => {
       state.vocabKeySet.add(v.key);
       v.occurrences.forEach((o) => state.vocabKeySet.add(Core.normalizeWord(o.surface)));
     });
+    if (updateUnderlines) {
+      refreshVocabUnderlines();
+    }
     renderVocabSidebar();
   }
 
@@ -1338,9 +1356,10 @@ Jensen Huang: People distill my products every single day.
     const dictHit = Core.lookupLexicon(wordObj.clean, state.customNotes);
     const lookupKey = dictHit ? dictHit.lemma : wordObj.clean;
     state.selectedWordKey = lookupKey;
+    const isMastered = Boolean(lookupKey && (state.knownWords.has(lookupKey) || state.knownWords.has(wordObj.clean)));
 
-    // Ensure clicked word is inspectable in sidebar if not already in vocabList
-    if (wordObj.clean && !state.vocabList.some((v) => v.key === lookupKey)) {
+    // Ensure clicked non-mastered word is inspectable in sidebar if not already in vocabList
+    if (!isMastered && wordObj.clean && !state.vocabList.some((v) => v.key === lookupKey)) {
       state.vocabList.unshift({
         key: lookupKey,
         word: lookupKey,
@@ -1348,6 +1367,7 @@ Jensen Huang: People distill my products every single day.
         ipa: dictHit ? dictHit.ipa : "",
         pos: dictHit ? dictHit.pos : "word",
         meaning: dictHit ? dictHit.meaning : "",
+        tag: dictHit ? (dictHit.tag || "") : "",
         inDict: Boolean(dictHit && dictHit.meaning),
         occurrences: [{
           cueId: cueIndex,
@@ -1362,13 +1382,18 @@ Jensen Huang: People distill my products every single day.
       });
     }
 
+    const displaySurface = wordObj.text.replace(/[.,!?;:]+$/, "");
     seekTo(seekTime, {
       autoplay: true,
       wordIndex,
-      toast: `定位单词 "${wordObj.text.replace(/[.,!?;:]+$/, "")}" · ${Core.formatTime(wordObj.start, true)}`
+      toast: isMastered
+        ? `定位熟词 "${displaySurface}" · ${Core.formatTime(wordObj.start, true)}`
+        : `定位单词 "${displaySurface}" · ${Core.formatTime(wordObj.start, true)}`
     });
 
-    renderVocabSidebar(lookupKey);
+    if (!isMastered) {
+      renderVocabSidebar(lookupKey);
+    }
   }
 
   // Demo Animation Loop (native Android MediaPlayer / HTML5 <audio> / timer fallback)
@@ -1696,7 +1721,7 @@ Jensen Huang: People distill my products every single day.
     el.transcriptList.innerHTML = "";
 
     if (!state.cues.length) {
-      el.transcriptList.innerHTML = `<div class="vocab-empty">当前未加载字幕。点击右上角“导入视频 / 字幕”上传 .srt 或 .vtt 文件。</div>`;
+      el.transcriptList.innerHTML = `<div class="vocab-empty">当前未加载字幕。点击右上角“我的课程” → “+ 导入课程 / 字幕”上传 .srt 或 .vtt 文件。</div>`;
       return;
     }
 
@@ -1814,13 +1839,86 @@ Jensen Huang: People distill my products every single day.
     }
   }
 
+  function buildStandaloneWordItem(wordKey) {
+    const inCurrent = state.vocabList.find((v) => v.key === wordKey);
+    if (inCurrent) return inCurrent;
+    const hit = Core.lookupLexicon(wordKey, state.customNotes);
+    return {
+      key: wordKey,
+      word: wordKey,
+      surface: wordKey,
+      ipa: hit ? hit.ipa : "",
+      pos: hit ? hit.pos : "",
+      meaning: hit ? hit.meaning : "",
+      tag: hit ? (hit.tag || "") : "",
+      inDict: Boolean(hit && hit.meaning),
+      occurrences: [],
+      cueIds: [],
+      firstTime: 0
+    };
+  }
+
+  function formatExamTagBadge(tagStr) {
+    if (!tagStr) return "";
+    const labels = {
+      gre: "GRE",
+      toefl: "TOEFL",
+      ielts: "IELTS",
+      cet6: "六级",
+      ky: "考研",
+      cet4: "四级",
+      gk: "高考",
+      zk: "中考"
+    };
+    const parts = tagStr.split(/\s+/).filter(Boolean);
+    const ordered = ["gre", "ielts", "toefl", "cet6", "ky", "cet4", "gk", "zk"];
+    const picked = [];
+    for (const k of ordered) {
+      if (parts.includes(k)) {
+        picked.push(labels[k]);
+        if (picked.length >= 2) break;
+      }
+    }
+    return picked.map((t) => `<span class="vocab-tag-pill">${escapeHtml(t)}</span>`).join("");
+  }
+
+  function markWordAsKnown(wordKey, displayWord) {
+    state.knownWords.add(wordKey);
+    state.savedWords.delete(wordKey);
+    persistUserData();
+    rebuildVocabulary({ updateUnderlines: true });
+    showToast(`已将 "${displayWord || wordKey}" 加入熟词本，后续不再展示`);
+  }
+
+  function removeWordFromKnown(wordKey, displayWord, { moveToSaved = false } = {}) {
+    state.knownWords.delete(wordKey);
+    if (moveToSaved) {
+      state.savedWords.add(wordKey);
+    }
+    persistUserData();
+    rebuildVocabulary({ updateUnderlines: true });
+    showToast(
+      moveToSaved
+        ? `已将 "${displayWord || wordKey}" 移至生词本`
+        : `已将 "${displayWord || wordKey}" 移出熟词本`
+    );
+  }
+
   // Contextual Vocabulary Sidebar Rendering
   function renderVocabSidebar(focusKey = null) {
     const q = state.vocabQuery.trim().toLowerCase();
-    let list = state.vocabList.slice();
+    let list = [];
 
     if (state.vocabTab === "saved") {
-      list = list.filter((item) => state.savedWords.has(item.key));
+      list = Array.from(state.savedWords)
+        .filter((k) => !state.knownWords.has(k))
+        .map((k) => buildStandaloneWordItem(k));
+    } else if (state.vocabTab === "known") {
+      list = Array.from(state.knownWords)
+        .sort()
+        .map((k) => buildStandaloneWordItem(k));
+    } else {
+      list = state.vocabList.filter((item) => !state.knownWords.has(item.key));
     }
 
     if (q) {
@@ -1834,19 +1932,40 @@ Jensen Huang: People distill my products every single day.
 
     el.vocabCountBadge.textContent = String(list.length);
     const mobileBadge = document.getElementById("mobileVocabBadge");
-    if (mobileBadge) mobileBadge.textContent = String(list.length);
+    if (mobileBadge) {
+      const activeTotal = state.vocabList.filter((i) => !state.knownWords.has(i.key)).length;
+      mobileBadge.textContent = String(activeTotal);
+    }
     el.vocabScroll.innerHTML = "";
 
     if (!list.length) {
-      const emptyMsg =
-        state.vocabTab === "saved"
-          ? "生词本还是空的。点击任意词卡上的“☆ 收藏”即可加入。"
-          : "未找到匹配的生词，也可以点击左侧台本中的任意单词立即查词定位。";
+      let emptyMsg = "未找到匹配的生词，也可以点击左侧台本中的任意单词立即查词定位。";
+      if (state.vocabTab === "saved") {
+        emptyMsg = "生词本还是空的。点击任意词卡上的“☆ 收藏”即可加入（跨课程永久保留）。";
+      } else if (state.vocabTab === "known") {
+        emptyMsg = "熟词本还是空的。点击任意词卡上的“✓ 熟词”，以后该词将不再额外展示。";
+      }
       el.vocabScroll.innerHTML = `<div class="vocab-empty">${emptyMsg}</div>`;
       return;
     }
 
     const activeCueIdx = state.activeCueIndex;
+    const isKnownTab = state.vocabTab === "known";
+    const limit = state.vocabRenderLimit || 120;
+
+    const appendMoreButton = (remaining) => {
+      if (remaining <= 0) return;
+      const moreBtn = document.createElement("button");
+      moreBtn.type = "button";
+      moreBtn.className = "btn";
+      moreBtn.style.width = "100%";
+      moreBtn.textContent = `展开更多词汇（剩余 ${remaining} 词）`;
+      moreBtn.addEventListener("click", () => {
+        state.vocabRenderLimit += 120;
+        renderVocabSidebar(focusKey);
+      });
+      el.vocabScroll.appendChild(moreBtn);
+    };
 
     if (state.vocabTab === "context") {
       const currentCueItems = list.filter((item) => item.cueIds.includes(activeCueIdx));
@@ -1858,7 +1977,7 @@ Jensen Huang: People distill my products every single day.
         label.innerHTML = `<span>当前句语境 · 第 ${activeCueIdx + 1} 句</span><span>${currentCueItems.length} 词</span>`;
         el.vocabScroll.appendChild(label);
         currentCueItems.forEach((item) => {
-          el.vocabScroll.appendChild(createVocabCard(item, true, focusKey === item.key));
+          el.vocabScroll.appendChild(createVocabCard(item, true, focusKey === item.key, false));
         });
       }
 
@@ -1867,15 +1986,19 @@ Jensen Huang: People distill my products every single day.
         label.className = "vocab-section-label";
         label.innerHTML = `<span>上下文词汇时间轴</span><span>${nearbyItems.length} 词</span>`;
         el.vocabScroll.appendChild(label);
-        nearbyItems.forEach((item) => {
-          el.vocabScroll.appendChild(createVocabCard(item, false, focusKey === item.key));
+        const visibleNearby = nearbyItems.slice(0, limit);
+        visibleNearby.forEach((item) => {
+          el.vocabScroll.appendChild(createVocabCard(item, false, focusKey === item.key, false));
         });
+        appendMoreButton(nearbyItems.length - visibleNearby.length);
       }
     } else {
-      list.forEach((item) => {
+      const visibleList = list.slice(0, limit);
+      visibleList.forEach((item) => {
         const isCurrent = item.cueIds.includes(activeCueIdx);
-        el.vocabScroll.appendChild(createVocabCard(item, isCurrent, focusKey === item.key));
+        el.vocabScroll.appendChild(createVocabCard(item, isCurrent, focusKey === item.key, isKnownTab));
       });
+      appendMoreButton(list.length - visibleList.length);
     }
 
     if (focusKey) {
@@ -1892,18 +2015,19 @@ Jensen Huang: People distill my products every single day.
       .replace(/"/g, "&quot;");
   }
 
-  function createVocabCard(item, isCurrentContext, isFocused) {
+  function createVocabCard(item, isCurrentContext, isFocused, isKnownMode = false) {
     const card = document.createElement("article");
     card.className = "vocab-card";
     card.dataset.vocabKey = item.key;
-    if (isCurrentContext) card.classList.add("is-current-context");
+    if (isCurrentContext && !isKnownMode) card.classList.add("is-current-context");
     if (isFocused) card.classList.add("is-focused");
 
     const bestOcc =
-      item.occurrences.find((o) => o.cueId === state.activeCueIndex) || item.occurrences[0];
+      item.occurrences.find((o) => o.cueId === state.activeCueIndex) || item.occurrences[0] || null;
     const isStarred = state.savedWords.has(item.key);
     const customNote = state.customNotes[item.key]?.meaning;
     const displayMeaning = customNote || item.meaning;
+    const examBadgesHtml = formatExamTagBadge(item.tag);
 
     // Top line
     const top = document.createElement("div");
@@ -1913,12 +2037,15 @@ Jensen Huang: People distill my products every single day.
         <div class="vocab-word-line">
           <span class="vocab-word">${escapeHtml(item.word)}</span>
           ${item.pos ? `<span class="vocab-pos">${escapeHtml(item.pos)}</span>` : ""}
+          ${examBadgesHtml}
         </div>
         ${item.ipa ? `<div class="vocab-ipa">${escapeHtml(item.ipa)}</div>` : ""}
       </div>
-      <button class="chip-btn" type="button" data-action="jump" title="跳转至该词出现的画面">
-        ▶ ${Core.formatTime(bestOcc.time)}
-      </button>
+      ${
+        bestOcc
+          ? `<button class="chip-btn" type="button" data-action="jump" title="跳转至该词出现的画面">▶ ${Core.formatTime(bestOcc.time)}</button>`
+          : `<span style="font-size:11px;color:var(--text-muted);">${isKnownMode ? "已掌握" : "跨课程生词"}</span>`
+      }
     `;
 
     // Meaning / editable custom note
@@ -1955,45 +2082,94 @@ Jensen Huang: People distill my products every single day.
       });
     });
 
-    // Context snippet with word highlighted
-    const snippet = document.createElement("div");
-    snippet.className = "vocab-snippet";
-    const safeSentence = escapeHtml(bestOcc.enSentence || "");
-    const safeSurface = bestOcc.surface.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const regex = new RegExp(`\\b(${safeSurface})\\b`, "i");
-    snippet.innerHTML = safeSentence.replace(regex, "<mark>$1</mark>");
+    // Context snippet (only when word appears in current video)
+    let snippet = null;
+    if (bestOcc && bestOcc.enSentence) {
+      snippet = document.createElement("div");
+      snippet.className = "vocab-snippet";
+      const safeSentence = escapeHtml(bestOcc.enSentence);
+      const safeSurface = (bestOcc.surface || item.word).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const regex = new RegExp(`\\b(${safeSurface})\\b`, "i");
+      snippet.innerHTML = safeSentence.replace(regex, "<mark>$1</mark>");
+    }
 
     // Footer actions
     const actions = document.createElement("div");
     actions.className = "vocab-card-actions";
-    actions.innerHTML = `
-      <div class="controls-group" style="gap:5px;">
-        <button class="chip-btn" type="button" data-action="speak" title="朗读该词发音">🔊 发音</button>
-        <span style="font-size:11px;color:var(--text-muted);">出现 ${item.occurrences.length} 次</span>
-      </div>
-      <button class="chip-btn ${isStarred ? "starred" : ""}" type="button" data-action="star">
-        ${isStarred ? "★ 已收藏" : "☆ 收藏"}
-      </button>
-    `;
+    if (isKnownMode) {
+      actions.innerHTML = `
+        <div class="controls-group" style="gap:5px;">
+          <button class="chip-btn" type="button" data-action="speak" title="朗读该词发音">🔊 发音</button>
+        </div>
+        <div class="controls-group" style="gap:5px;">
+          <button class="chip-btn" type="button" data-action="move-saved" title="移回生词本重点复习">☆ 转生词本</button>
+          <button class="chip-btn restore-btn" type="button" data-action="unknow" title="移出熟词本，恢复在字幕和语境中展示">↩ 移出熟词</button>
+        </div>
+      `;
+    } else {
+      actions.innerHTML = `
+        <div class="controls-group" style="gap:5px;">
+          <button class="chip-btn" type="button" data-action="speak" title="朗读该词发音">🔊 发音</button>
+          ${bestOcc ? `<span style="font-size:11px;color:var(--text-muted);">出现 ${item.occurrences.length} 次</span>` : ""}
+        </div>
+        <div class="controls-group" style="gap:5px;">
+          <button class="chip-btn known-btn" type="button" data-action="know" title="标为已掌握熟词，后续不再额外展示">✓ 熟词</button>
+          <button class="chip-btn ${isStarred ? "starred" : ""}" type="button" data-action="star">
+            ${isStarred ? "★ 生词本" : "☆ 收藏"}
+          </button>
+        </div>
+      `;
+    }
 
-    top.querySelector('[data-action="jump"]').addEventListener("click", () => {
-      seekToWord(bestOcc.cueId, bestOcc.wordIndex);
-    });
+    const jumpBtn = top.querySelector('[data-action="jump"]');
+    if (jumpBtn && bestOcc) {
+      jumpBtn.addEventListener("click", () => {
+        seekToWord(bestOcc.cueId, bestOcc.wordIndex);
+      });
+    }
 
     actions.querySelector('[data-action="speak"]').addEventListener("click", () => {
       speakText(item.word, 0.92, { isUserAction: true, fallbackOcc: bestOcc });
     });
 
-    actions.querySelector('[data-action="star"]').addEventListener("click", () => {
-      if (state.savedWords.has(item.key)) state.savedWords.delete(item.key);
-      else state.savedWords.add(item.key);
-      persistUserData();
-      renderVocabSidebar();
-    });
+    const knowBtn = actions.querySelector('[data-action="know"]');
+    if (knowBtn) {
+      knowBtn.addEventListener("click", () => {
+        markWordAsKnown(item.key, item.word);
+      });
+    }
+
+    const unknowBtn = actions.querySelector('[data-action="unknow"]');
+    if (unknowBtn) {
+      unknowBtn.addEventListener("click", () => {
+        removeWordFromKnown(item.key, item.word, { moveToSaved: false });
+      });
+    }
+
+    const moveSavedBtn = actions.querySelector('[data-action="move-saved"]');
+    if (moveSavedBtn) {
+      moveSavedBtn.addEventListener("click", () => {
+        removeWordFromKnown(item.key, item.word, { moveToSaved: true });
+      });
+    }
+
+    const starBtn = actions.querySelector('[data-action="star"]');
+    if (starBtn) {
+      starBtn.addEventListener("click", () => {
+        if (state.savedWords.has(item.key)) {
+          state.savedWords.delete(item.key);
+        } else {
+          state.savedWords.add(item.key);
+          state.knownWords.delete(item.key);
+        }
+        persistUserData();
+        renderVocabSidebar();
+      });
+    }
 
     card.appendChild(top);
     card.appendChild(meaningEl);
-    card.appendChild(snippet);
+    if (snippet) card.appendChild(snippet);
     card.appendChild(actions);
     return card;
   }
@@ -2239,13 +2415,24 @@ Jensen Huang: People distill my products every single day.
     };
   }
 
-  // Export Saved Vocab as CSV
+  // Export Saved / Known Vocab as CSV
   function exportVocabCsv() {
-    const targetList = state.savedWords.size
-      ? state.vocabList.filter((v) => state.savedWords.has(v.key))
-      : state.vocabList;
+    const isKnownExport = state.vocabTab === "known";
+    let targetList = [];
+    if (isKnownExport) {
+      targetList = Array.from(state.knownWords)
+        .sort()
+        .map((k) => buildStandaloneWordItem(k));
+    } else if (state.savedWords.size > 0) {
+      targetList = Array.from(state.savedWords)
+        .filter((k) => !state.knownWords.has(k))
+        .map((k) => buildStandaloneWordItem(k));
+    } else {
+      targetList = state.vocabList.filter((v) => !state.knownWords.has(v.key));
+    }
+
     if (!targetList.length) {
-      showToast("暂无可导出的生词");
+      showToast(isKnownExport ? "熟词本暂无可导出的词汇" : "暂无可导出的生词");
       return;
     }
 
@@ -2253,7 +2440,8 @@ Jensen Huang: People distill my products every single day.
     const rows = targetList.map((v) => {
       const occ = v.occurrences[0] || { time: 0, enSentence: "" };
       const meaning = state.customNotes[v.key]?.meaning || v.meaning || "";
-      return [v.word, v.ipa, v.pos, meaning, Core.formatTime(occ.time), occ.enSentence]
+      const timeStr = v.occurrences.length ? Core.formatTime(occ.time) : "";
+      return [v.word, v.ipa, v.pos, meaning, timeStr, occ.enSentence]
         .map((cell) => `"${String(cell || "").replace(/"/g, '""')}"`)
         .join(",");
     });
@@ -2263,10 +2451,10 @@ Jensen Huang: People distill my products every single day.
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "echoframe-vocabulary.csv";
+    a.download = isKnownExport ? "echoframe-known-words.csv" : "echoframe-vocabulary.csv";
     a.click();
     URL.revokeObjectURL(url);
-    showToast(`已导出 ${targetList.length} 个生词为 CSV`);
+    showToast(`已导出 ${targetList.length} 个${isKnownExport ? "熟词" : "生词"}为 CSV`);
   }
 
   // File Upload & Pasted SRT Handling
@@ -2554,6 +2742,7 @@ Jensen Huang: People distill my products every single day.
     el.vocabTabs.querySelectorAll(".vocab-tab").forEach((tab) => {
       tab.addEventListener("click", () => {
         state.vocabTab = tab.dataset.vocabTab;
+        state.vocabRenderLimit = 120;
         el.vocabTabs.querySelectorAll(".vocab-tab").forEach((t) => t.classList.toggle("active", t === tab));
         renderVocabSidebar();
       });
@@ -2561,6 +2750,7 @@ Jensen Huang: People distill my products every single day.
 
     el.vocabSearchInput.addEventListener("input", () => {
       state.vocabQuery = el.vocabSearchInput.value;
+      state.vocabRenderLimit = 120;
       renderVocabSidebar();
     });
 
@@ -2582,7 +2772,9 @@ Jensen Huang: People distill my products every single day.
     el.exportVocabBtn.addEventListener("click", exportVocabCsv);
 
     // Modals (Upload & Courses)
-    el.openUploadBtn.addEventListener("click", () => el.uploadModal.classList.remove("hidden"));
+    if (el.openUploadBtn) {
+      el.openUploadBtn.addEventListener("click", () => el.uploadModal.classList.remove("hidden"));
+    }
     el.closeUploadBtn.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
     el.cancelUploadBtn.addEventListener("click", () => el.uploadModal.classList.add("hidden"));
     el.applyUploadBtn.addEventListener("click", applyLocalUploads);
@@ -2772,7 +2964,9 @@ Jensen Huang: People distill my products every single day.
     const desktopOpenBtn = document.getElementById("desktopOpenVideoBtn");
     if (window.echoframeDesktop?.isElectron && desktopOpenBtn) {
       desktopOpenBtn.style.display = "";
-      el.openUploadBtn.classList.remove("btn-primary");
+      if (el.openUploadBtn) {
+        el.openUploadBtn.classList.remove("btn-primary");
+      }
 
       const triggerDesktopOpenVideo = async () => {
         const picked = await window.echoframeDesktop.openVideoWithAutoSub();

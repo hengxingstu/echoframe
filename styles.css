@@ -1022,7 +1022,7 @@ button, input, select {
 
 .vocab-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -1033,18 +1033,47 @@ button, input, select {
 .vocab-tab {
   border: none;
   background: transparent;
-  padding: 5px 6px;
-  font-size: 12px;
+  padding: 5px 4px;
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--text-secondary);
   border-radius: 6px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .vocab-tab.active {
   background: var(--surface);
   color: var(--text);
   box-shadow: var(--shadow-sm);
+}
+
+.vocab-tag-pill {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.chip-btn.known-btn:hover {
+  border-color: #16a34a;
+  color: #16a34a;
+  background: rgba(22, 163, 74, 0.08);
+}
+
+.chip-btn.restore-btn {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.btn-primary .count-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
 }
 
 .vocab-search {

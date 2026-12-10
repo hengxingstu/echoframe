@@ -26,15 +26,12 @@
     </div>
 
     <div class="header-actions">
-      <button id="openCoursesBtn" class="btn" type="button" title="查看与切换最近保存的课程">
-        <span>我的课程</span>
-        <span id="coursesCountBadge" class="count-badge">1</span>
-      </button>
       <button id="desktopOpenVideoBtn" class="btn btn-primary" type="button" style="display:none;">
         <span>打开本地视频</span>
       </button>
-      <button id="openUploadBtn" class="btn btn-primary" type="button">
-        <span>导入视频 / 字幕</span>
+      <button id="openCoursesBtn" class="btn btn-primary" type="button" title="查看、切换或导入课程">
+        <span>我的课程</span>
+        <span id="coursesCountBadge" class="count-badge">1</span>
       </button>
       <button id="themeToggleBtn" class="btn btn-icon" type="button" title="切换浅色/深色主题" aria-label="切换主题">◐</button>
       <button id="openHelpBtn" class="btn btn-icon" type="button" title="快捷键说明" aria-label="快捷键说明">?</button>
@@ -181,6 +178,7 @@
           <button type="button" class="vocab-tab active" data-vocab-tab="context" role="tab">当前语境</button>
           <button type="button" class="vocab-tab" data-vocab-tab="all" role="tab">本片生词</button>
           <button type="button" class="vocab-tab" data-vocab-tab="saved" role="tab">生词本</button>
+          <button type="button" class="vocab-tab" data-vocab-tab="known" role="tab">熟词本</button>
         </div>
 
         <input id="vocabSearchInput" class="vocab-search" type="search" placeholder="筛选生词或释义…" aria-label="筛选生词" />
@@ -283,7 +281,7 @@
       <div class="modal-footer">
         <button id="coursesRestoreBuiltinBtn" class="btn" type="button">恢复黄仁勋访谈</button>
         <div class="controls-group">
-          <button id="coursesImportNewBtn" class="btn btn-primary" type="button">+ 导入新课程</button>
+          <button id="coursesImportNewBtn" class="btn btn-primary" type="button">+ 导入课程 / 字幕</button>
         </div>
       </div>
     </div>
@@ -311,6 +309,7 @@
     </div>
   </div>
 
+  <script src="./dict-core.js"></script>
   <script src="./lexicon.js"></script>
   <script src="./demo-data.js"></script>
   <script src="./app.js"></script>
