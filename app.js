@@ -12,6 +12,7 @@
   const STORAGE_KNOWN_KEY = "echoframe_known_words_v1";
   const STORAGE_NOTES_KEY = "echoframe_custom_notes_v1";
   const STORAGE_THEME_KEY = "echoframe_theme_v1";
+  const STORAGE_LEVEL_KEY = "echoframe_vocab_level_v1";
   const STORAGE_COURSES_KEY = "echoframe_courses_meta_v1";
   const STORAGE_LAST_PROGRESS_KEY = "echoframe_last_progress_v1";
   const BUILTIN_COURSE_ID = "builtin_jensen";
@@ -43,6 +44,7 @@
     demoHardSub: false,
     vocabTab: "context", // context | all | saved | known
     vocabQuery: "",
+    vocabLevel: localStorage.getItem(STORAGE_LEVEL_KEY) || "all",
     vocabRenderLimit: 120,
     savedWords: loadJsonSet(STORAGE_SAVED_KEY),
     knownWords: loadJsonSet(STORAGE_KNOWN_KEY),
@@ -51,6 +53,7 @@
     activeCourseId: null,
     isSwitchingCourse: false,
     sessionVideoBlobs: new Map(),
+    nativeMediaCacheJobs: new Map(),
     pendingResumeTime: null,
     objectUrl: null,
     videoBlobUrl: null,
@@ -63,6 +66,9 @@
     demoClockMode: "timer", // native | audio | timer
     nativePollTs: 0,
     nativeVideoSyncTs: 0,
+    lastMediaSessionCourseKey: "",
+    lastHeartbeatTs: 0,
+    lastHeartbeatCue: -1,
     volumeWarnedOnce: false,
     clipStopTimer: null,
     playRequestSeq: 0,
@@ -95,6 +101,233 @@
       state.nativeAudioAsset &&
       state.androidAudioMode === "native"
     );
+  }
+
+  // Convert Uint8Array to base64 safely in chunks (avoids call-stack overflow on large buffers)
+  function uint8ToBase64(bytes) {
+    const step = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += step) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
+    }
+    return btoa(parts.join(""));
+  }
+
+  // Stream a user-imported video/audio Blob to Android native storage once per course
+  // so EchoFrameMediaService can continue playing audio natively after screen lock.
+  async function cacheCourseMediaToNative(courseId, blob) {
+    const nativeAudio = getNativeAndroidAudio();
+    if (!courseId || !blob || !nativeAudio || typeof nativeAudio.appendMediaChunk !== "function") {
+      return false;
+    }
+    if (state.nativeMediaCacheJobs.has(courseId)) {
+      return state.nativeMediaCacheJobs.get(courseId);
+    }
+
+    const job = (async () => {
+      try {
+        if (typeof nativeAudio.hasCachedMedia === "function") {
+          const check = await nativeAudio.hasCachedMedia({ courseId });
+          if (check && check.cached && (check.size === blob.size || check.size > 1024)) {
+            return true;
+          }
+        }
+        await nativeAudio.beginMediaCache({ courseId });
+        const chunkSize = 1536 * 1024; // 1.5 MB chunks keep peak WebView memory low
+        for (let offset = 0; offset < blob.size; offset += chunkSize) {
+          const slice = blob.slice(offset, Math.min(blob.size, offset + chunkSize));
+          const buf = await slice.arrayBuffer();
+          const b64 = uint8ToBase64(new Uint8Array(buf));
+          await nativeAudio.appendMediaChunk({ courseId, dataBase64: b64 });
+        }
+        await nativeAudio.finishMediaCache({ courseId });
+        return true;
+      } catch {
+        return false;
+      } finally {
+        state.nativeMediaCacheJobs.delete(courseId);
+      }
+    })();
+
+    state.nativeMediaCacheJobs.set(courseId, job);
+    return job;
+  }
+
+  function syncDesktopBrowserMediaSession() {
+    if (isCapacitorNative() || typeof navigator === "undefined" || !("mediaSession" in navigator)) {
+      return;
+    }
+    try {
+      const cue = state.cues[state.activeCueIndex];
+      const titleText = cue?.en || state.title || "EchoFrame 回声帧";
+      const artistText = cue?.zh || state.title || "逐句精听";
+      if (typeof MediaMetadata !== "undefined") {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: titleText,
+          artist: artistText,
+          album: state.title || "EchoFrame"
+        });
+      }
+      navigator.mediaSession.playbackState = state.isPlaying ? "playing" : "paused";
+      navigator.mediaSession.setActionHandler("play", () => { if (!state.isPlaying) startPlayback(); });
+      navigator.mediaSession.setActionHandler("pause", () => { if (state.isPlaying) pausePlayback(); });
+      navigator.mediaSession.setActionHandler("previoustrack", () => {
+        if (state.cues.length) seekToCue(Math.max(0, state.activeCueIndex - 1), true);
+      });
+      navigator.mediaSession.setActionHandler("nexttrack", () => {
+        if (state.cues.length) seekToCue(Math.min(state.cues.length - 1, state.activeCueIndex + 1), true);
+      });
+      // Disable seek/scrub handlers so media controls stay strictly sentence-based
+      navigator.mediaSession.setActionHandler("seekto", null);
+      navigator.mediaSession.setActionHandler("seekbackward", null);
+      navigator.mediaSession.setActionHandler("seekforward", null);
+    } catch {
+      // Best-effort browser MediaSession
+    }
+  }
+
+  function syncNativeMediaSession({ includeCues = false } = {}) {
+    syncDesktopBrowserMediaSession();
+    const nativeAudio = getNativeAndroidAudio();
+    if (!nativeAudio || typeof nativeAudio.updateMediaSession !== "function") return;
+
+    const cid = state.activeCourseId || BUILTIN_COURSE_ID;
+    const courseKey = `${cid}:${state.cues.length}`;
+    const sendCues = includeCues || courseKey !== state.lastMediaSessionCourseKey;
+    if (sendCues) {
+      state.lastMediaSessionCourseKey = courseKey;
+    }
+
+    const payload = {
+      courseId: cid,
+      title: state.title || "EchoFrame 回声帧",
+      positionMs: Math.round((state.currentTime || 0) * 1000),
+      playing: Boolean(state.isPlaying),
+      rate: state.playbackRate || 1,
+      loopCue: Boolean(state.loopCue),
+      useNativeAudio: shouldUseNativeVideoAudio()
+    };
+    if (sendCues) {
+      payload.cues = state.cues.map((c) => ({
+        s: Math.round((c.start || 0) * 1000),
+        e: Math.round((c.end || 0) * 1000),
+        en: c.en || "",
+        zh: c.zh || ""
+      }));
+    }
+    nativeAudio.updateMediaSession(payload).catch(() => {});
+  }
+
+  function sendNativePlaybackHeartbeat(force = false) {
+    const nativeAudio = getNativeAndroidAudio();
+    if (!nativeAudio || typeof nativeAudio.syncPlaybackHeartbeat !== "function") return;
+    const now = performance.now();
+    const cueChanged = state.activeCueIndex !== state.lastHeartbeatCue;
+    if (!force && !cueChanged && now - state.lastHeartbeatTs < 700) return;
+    state.lastHeartbeatTs = now;
+    state.lastHeartbeatCue = state.activeCueIndex;
+    nativeAudio
+      .syncPlaybackHeartbeat({
+        positionMs: Math.round((state.currentTime || 0) * 1000),
+        playing: Boolean(state.isPlaying),
+        rate: state.playbackRate || 1,
+        cueIndex: state.activeCueIndex
+      })
+      .catch(() => {});
+  }
+
+  function bindNativeMediaListeners() {
+    const nativeAudio = getNativeAndroidAudio();
+    if (!nativeAudio || typeof nativeAudio.addListener !== "function") return;
+
+    nativeAudio.addListener("mediaCommand", (evt) => {
+      const cmd = evt?.command;
+      const posSec = typeof evt?.positionMs === "number" ? evt.positionMs / 1000 : state.currentTime;
+      const playing = Boolean(evt?.playing);
+      if (!cmd) return;
+
+      if (cmd === "prev" || cmd === "next") {
+        if (shouldUseNativeVideoAudio() || document.visibilityState === "hidden") {
+          state.currentTime = Math.max(0, Math.min(state.duration, posSec));
+          if (!state.isDemo && state.objectUrl && el.videoPlayer.readyState >= 1) {
+            try {
+              el.videoPlayer.currentTime = state.currentTime;
+            } catch {
+              // Ignore seek while hidden
+            }
+          }
+          syncUiToTime(state.currentTime, true);
+          persistActiveCourseProgress(true);
+        } else if (state.cues.length) {
+          const delta = cmd === "prev" ? -1 : 1;
+          const targetIdx = Math.max(0, Math.min(state.cues.length - 1, state.activeCueIndex + delta));
+          seekToCue(targetIdx, true);
+        } else {
+          const delta = cmd === "prev" ? -5 : 5;
+          seekTo(state.currentTime + delta, { autoplay: true });
+        }
+      } else if (cmd === "play") {
+        if (document.visibilityState !== "hidden" && !state.isPlaying) {
+          startPlayback();
+        } else {
+          state.isPlaying = true;
+          el.playPauseBtn.textContent = "⏸ 暂停";
+        }
+      } else if (cmd === "pause") {
+        if (typeof evt?.positionMs === "number") {
+          state.currentTime = Math.max(0, Math.min(state.duration, posSec));
+          syncUiToTime(state.currentTime, false);
+        }
+        if (state.isPlaying || !playing) {
+          pausePlayback();
+        }
+      }
+    });
+
+    nativeAudio.addListener("backgroundSync", (evt) => {
+      if (!evt) return;
+      const posSec = Math.max(0, Math.min(state.duration || 999999, (evt.positionMs || 0) / 1000));
+      const playing = Boolean(evt.playing);
+      const handoffEnded = Boolean(evt.handoffEnded);
+
+      state.pendingResumeTime = null;
+      state.currentTime = posSec;
+      if (!state.isDemo && state.objectUrl) {
+        if (el.videoPlayer.readyState >= 1) {
+          try {
+            el.videoPlayer.currentTime = posSec;
+          } catch {
+            state.pendingResumeTime = posSec;
+          }
+        } else {
+          state.pendingResumeTime = posSec;
+        }
+      }
+      syncUiToTime(posSec, true);
+      persistActiveCourseProgress(true);
+
+      if (handoffEnded) {
+        if (playing) {
+          // Smoothly resume foreground WebView <video> from the exact background MediaPlayer millisecond
+          state.isPlaying = false;
+          startPlayback();
+        } else if (state.isPlaying) {
+          pausePlayback();
+        }
+      } else if (shouldUseNativeVideoAudio()) {
+        if (playing) {
+          state.isPlaying = true;
+          el.playPauseBtn.textContent = "⏸ 暂停";
+          el.videoPlayer.muted = true;
+          el.videoPlayer.playbackRate = state.playbackRate;
+          const p = el.videoPlayer.play();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+          runVideoSyncLoop();
+        } else if (state.isPlaying) {
+          pausePlayback();
+        }
+      }
+    });
   }
 
   // DOM References
@@ -146,6 +379,7 @@
     transcriptList: document.getElementById("transcriptList"),
     vocabCountBadge: document.getElementById("vocabCountBadge"),
     vocabTabs: document.getElementById("vocabTabs"),
+    vocabLevelSelect: document.getElementById("vocabLevelSelect"),
     vocabSearchInput: document.getElementById("vocabSearchInput"),
     vocabScroll: document.getElementById("vocabScroll"),
     exportVocabBtn: document.getElementById("exportVocabBtn"),
@@ -490,6 +724,10 @@ Jensen Huang: People distill my products every single day.
       if (removed && removed.id !== BUILTIN_COURSE_ID) {
         state.sessionVideoBlobs.delete(removed.id);
         CourseVideoDB.remove(removed.id);
+        const nativeAudio = getNativeAndroidAudio();
+        if (nativeAudio && typeof nativeAudio.deleteCachedMedia === "function") {
+          nativeAudio.deleteCachedMedia({ courseId: removed.id }).catch(() => {});
+        }
       }
     }
 
@@ -500,12 +738,15 @@ Jensen Huang: People distill my products every single day.
           showToast("视频较大未能写入离线缓存，本次打开期间可正常切换课程", 3600);
         }
       });
+      // Mirror to Android native disk in background so lock-screen playback continues seamlessly
+      cacheCourseMediaToNative(courseId, videoBlob);
     }
 
     state.activeCourseId = courseId;
     saveLastProgressSnapshot(record);
     saveCoursesMeta();
     renderCoursesUI();
+    syncNativeMediaSession({ includeCues: true });
     return record;
   }
 
@@ -650,6 +891,7 @@ Jensen Huang: People distill my products every single day.
       saveLastProgressSnapshot(course);
       saveCoursesMeta();
       renderCoursesUI();
+      syncNativeMediaSession({ includeCues: true });
       if (el.coursesModal) el.coursesModal.classList.add("hidden");
       if (!silent) {
         const resumeNote = resumeSnapshot.currentTime > 0.4
@@ -705,6 +947,8 @@ Jensen Huang: People distill my products every single day.
         }
         if (blob) {
           videoUrl = URL.createObjectURL(blob);
+          // Warm Android native media cache for already-imported courses so lock-screen playback works immediately
+          cacheCourseMediaToNative(course.id, blob);
         } else if (!silent) {
           showToast("原视频未缓存离线副本，已恢复该课程的字幕与进度（可重新选视频关联）", 4200);
         }
@@ -734,6 +978,10 @@ Jensen Huang: People distill my products every single day.
 
     state.sessionVideoBlobs.delete(courseId);
     CourseVideoDB.remove(courseId);
+    const nativeAudio = getNativeAndroidAudio();
+    if (nativeAudio && typeof nativeAudio.deleteCachedMedia === "function") {
+      nativeAudio.deleteCachedMedia({ courseId }).catch(() => {});
+    }
     saveCoursesMeta();
 
     if (wasActive) {
@@ -1150,7 +1398,13 @@ Jensen Huang: People distill my products every single day.
   }
 
   function rebuildVocabulary({ updateUnderlines = false } = {}) {
-    state.vocabList = Core.extractVocabulary(state.cues, state.customNotes, state.savedWords, state.knownWords);
+    state.vocabList = Core.extractVocabulary(
+      state.cues,
+      state.customNotes,
+      state.savedWords,
+      state.knownWords,
+      state.vocabLevel
+    );
     state.vocabKeySet = new Set();
     state.vocabList.forEach((v) => {
       state.vocabKeySet.add(v.key);
@@ -1187,6 +1441,7 @@ Jensen Huang: People distill my products every single day.
     state.isPlaying = true;
     const reqSeq = ++state.playRequestSeq;
     el.playPauseBtn.textContent = "⏸ 暂停";
+    syncNativeMediaSession();
 
     if (!state.isDemo && state.objectUrl) {
       const startRealVideo = () => {
@@ -1435,6 +1690,7 @@ Jensen Huang: People distill my products every single day.
     drawDemoCanvas();
     if (shouldPersist) {
       persistActiveCourseProgress(true);
+      syncNativeMediaSession();
     }
   }
 
@@ -1476,6 +1732,7 @@ Jensen Huang: People distill my products every single day.
 
     syncUiToTime(clamped, true);
     persistActiveCourseProgress(true);
+    sendNativePlaybackHeartbeat(true);
 
     if (toast) showToast(toast);
 
@@ -1485,6 +1742,7 @@ Jensen Huang: People distill my products every single day.
     } else {
       cancelSpeech();
       drawDemoCanvas();
+      syncNativeMediaSession();
     }
   }
 
@@ -1768,6 +2026,9 @@ Jensen Huang: People distill my products every single day.
 
     state.currentTime = t;
     syncUiToTime(t, false);
+    if (state.isPlaying) {
+      sendNativePlaybackHeartbeat(false);
+    }
   }
 
   // Sync Active Cue, Active Word, Overlay, Timeline & Contextual Vocab
@@ -2841,6 +3102,7 @@ Jensen Huang: People distill my products every single day.
         }
       }
       persistActiveCourseProgress(true);
+      syncNativeMediaSession();
       showToast(`倍速已设为 ${state.playbackRate}x`);
     });
 
@@ -2910,7 +3172,7 @@ Jensen Huang: People distill my products every single day.
       el.demoAudio.addEventListener("ended", pausePlayback);
     }
 
-    // Vocab tabs & search
+    // Vocab tabs, English proficiency level filter & search
     el.vocabTabs.querySelectorAll(".vocab-tab").forEach((tab) => {
       tab.addEventListener("click", () => {
         state.vocabTab = tab.dataset.vocabTab;
@@ -2919,6 +3181,36 @@ Jensen Huang: People distill my products every single day.
         renderVocabSidebar();
       });
     });
+
+    if (el.vocabLevelSelect) {
+      el.vocabLevelSelect.value = state.vocabLevel || "all";
+      el.vocabLevelSelect.addEventListener("change", () => {
+        state.vocabLevel = el.vocabLevelSelect.value || "all";
+        state.vocabRenderLimit = 120;
+        try {
+          localStorage.setItem(STORAGE_LEVEL_KEY, state.vocabLevel);
+        } catch {
+          // Ignore storage error
+        }
+        const unfilteredCount = Core.extractVocabulary(
+          state.cues,
+          state.customNotes,
+          state.savedWords,
+          state.knownWords,
+          "all"
+        ).length;
+        rebuildVocabulary({ updateUnderlines: true });
+        const keptCount = state.vocabList.length;
+        const hiddenCount = Math.max(0, unfilteredCount - keptCount);
+        const levelMeta = (Core.VOCAB_LEVELS || []).find((l) => l.id === state.vocabLevel);
+        const label = levelMeta ? levelMeta.shortLabel : state.vocabLevel;
+        if (state.vocabLevel === "all") {
+          showToast(`已切换至「${label}」，显示全部 ${keptCount} 个生词`);
+        } else {
+          showToast(`已设为「${label}」，自动过滤 ${hiddenCount} 个简单词，保留 ${keptCount} 个进阶词`, 3000);
+        }
+      });
+    }
 
     el.vocabSearchInput.addEventListener("input", () => {
       state.vocabQuery = el.vocabSearchInput.value;
@@ -3379,6 +3671,7 @@ Jensen Huang: People distill my products every single day.
   initTimelineScrubbing();
   initMaskBarInteractions();
   bindEvents();
+  bindNativeMediaListeners();
   renderCoursesUI();
   bootstrapDefaultProject();
 })();

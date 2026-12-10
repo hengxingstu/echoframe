@@ -181,6 +181,18 @@
           <button type="button" class="vocab-tab" data-vocab-tab="known" role="tab">熟词本</button>
         </div>
 
+        <div class="vocab-level-row">
+          <label for="vocabLevelSelect" class="vocab-level-label">英语水平</label>
+          <select id="vocabLevelSelect" class="vocab-level-select" aria-label="选择英语水平自动过滤简单词">
+            <option value="all">全部生词（初学不过滤）</option>
+            <option value="zk">初中以上（过滤中考词）</option>
+            <option value="gk">高中以上（过滤中高考词）</option>
+            <option value="cet4">四级以上（过滤四级及以下）</option>
+            <option value="cet6">六级/考研以上（留托福雅思+）</option>
+            <option value="ielts">托福雅思以上（仅留GRE/专业词）</option>
+          </select>
+        </div>
+
         <input id="vocabSearchInput" class="vocab-search" type="search" placeholder="筛选生词或释义…" aria-label="筛选生词" />
       </div>
 

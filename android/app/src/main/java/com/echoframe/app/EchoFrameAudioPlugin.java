@@ -7,10 +7,10 @@ import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
-import android.media.MediaPlayer;
-import android.media.PlaybackParams;
 import android.os.Build;
 import android.speech.tts.TextToSpeech;
+import android.util.Base64;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -19,36 +19,62 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.json.JSONObject;
 
 @CapacitorPlugin(name = "EchoFrameAudio")
 public class EchoFrameAudioPlugin extends Plugin {
-    private static final String CACHE_PREFIX = "ef_v6_";
-
-    private final Object mediaLock = new Object();
-    private MediaPlayer mediaPlayer;
-    private String loadedAssetPath;
-    private boolean mediaPrepared = false;
-    private boolean isMuted = false;
-    private float currentRate = 1.0f;
-    private float appliedRate = 1.0f;
-    private volatile String lastMediaError = "";
+    private static final String COURSE_MEDIA_DIR = "echoframe_courses";
 
     private final Object ttsLock = new Object();
     private TextToSpeech tts;
     private volatile boolean ttsReady = false;
+    private float currentRate = 1.0f;
 
     private final AudioManager.OnAudioFocusChangeListener focusChangeListener = focusChange -> {
         // Keep media playback uninterrupted on transient ducks; system handles volume ducking
     };
     private AudioFocusRequest audioFocusRequest;
 
+    public static void onHostActivityPause(Context ctx) {
+        EchoFrameMediaService.onHostActivityPause(ctx);
+    }
+
+    public static void onHostActivityResume() {
+        EchoFrameMediaService.onHostActivityResume();
+    }
+
     @Override
     public void load() {
         super.load();
+
+        // Bridge lock-screen MediaSession commands & background resume sync directly to JS
+        EchoFrameMediaService.setEventListener(new EchoFrameMediaService.ServiceEventListener() {
+            @Override
+            public void onMediaCommand(String command, long positionMs, int cueIndex, boolean playing) {
+                JSObject payload = new JSObject();
+                payload.put("command", command);
+                payload.put("positionMs", positionMs);
+                payload.put("cueIndex", cueIndex);
+                payload.put("playing", playing);
+                notifyListeners("mediaCommand", payload);
+            }
+
+            @Override
+            public void onBackgroundSync(long positionMs, int cueIndex, boolean playing, float rate, String courseId, boolean handoffEnded) {
+                JSObject payload = new JSObject();
+                payload.put("positionMs", positionMs);
+                payload.put("cueIndex", cueIndex);
+                payload.put("playing", playing);
+                payload.put("rate", rate);
+                payload.put("courseId", courseId != null ? courseId : "");
+                payload.put("handoffEnded", handoffEnded);
+                notifyListeners("backgroundSync", payload);
+            }
+        });
+
         // Defensive init: never allow TTS binding issues on OEM ROMs to block plugin registration
         try {
             tts = new TextToSpeech(getContext(), status -> {
@@ -106,18 +132,6 @@ public class EchoFrameAudioPlugin extends Plugin {
         return AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
     }
 
-    private void abandonMediaAudioFocus() {
-        try {
-            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) return;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
-                am.abandonAudioFocusRequest(audioFocusRequest);
-            }
-        } catch (Throwable ignored) {
-            // Ignore abandon errors
-        }
-    }
-
     private void populateAudioInfo(JSObject target) {
         try {
             AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
@@ -151,108 +165,192 @@ public class EchoFrameAudioPlugin extends Plugin {
         }
     }
 
-    private void releasePlayerLocked() {
-        mediaPrepared = false;
-        loadedAssetPath = null;
-        appliedRate = 1.0f;
-        if (mediaPlayer != null) {
-            try {
-                if (mediaPlayer.isPlaying()) {
-                    mediaPlayer.stop();
-                }
-            } catch (Exception ignored) {
-                // Ignore stop errors
-            }
-            try {
-                mediaPlayer.release();
-            } catch (Exception ignored) {
-                // Ignore release errors
-            }
-            mediaPlayer = null;
-        }
-    }
-
-    private File extractAssetToCache(String normalizedAssetPath) throws IOException {
-        String safeName = CACHE_PREFIX + normalizedAssetPath.replace('/', '_');
-        File cached = new File(getContext().getCacheDir(), safeName);
-        if (cached.exists() && cached.length() > 1024) {
-            return cached;
-        }
-        File tmp = new File(getContext().getCacheDir(), safeName + ".tmp");
-        try (InputStream in = getContext().getAssets().open(normalizedAssetPath);
-             FileOutputStream out = new FileOutputStream(tmp)) {
-            byte[] buf = new byte[32768];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-            }
-            out.flush();
-        }
-        if (cached.exists()) {
+    private File getCourseMediaFile(String courseId, boolean temp) {
+        String safe = (courseId != null ? courseId : "default").replaceAll("[^a-zA-Z0-9._-]", "_");
+        File dir = new File(getContext().getFilesDir(), COURSE_MEDIA_DIR);
+        if (!dir.exists()) {
             //noinspection ResultOfMethodCallIgnored
-            cached.delete();
+            dir.mkdirs();
         }
-        if (!tmp.renameTo(cached)) {
-            return tmp;
-        }
-        return cached;
+        return new File(dir, safe + (temp ? ".media.tmp" : ".media"));
     }
 
-    private void ensureLoadedLocked(String assetName) throws IOException {
-        String normalized = assetName.startsWith("public/") ? assetName : "public/" + assetName;
-        if (mediaPlayer != null && mediaPrepared && normalized.equals(loadedAssetPath)) {
-            return;
-        }
-        releasePlayerLocked();
-        lastMediaError = "";
+    // ---- Lock-Screen MediaSession & Background Handoff API ----
 
-        // Always extract to a local cache file so MediaPlayer uses a clean filesystem path
-        // (avoids APK AssetFileDescriptor offset/alignment quirks across OEM ROMs)
-        File cachedFile = extractAssetToCache(normalized);
+    @PluginMethod
+    public void updateMediaSession(PluginCall call) {
+        String courseId = call.getString("courseId", "");
+        String title = call.getString("title", "EchoFrame 回声帧");
+        long positionMs = call.getLong("positionMs", 0L);
+        boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", false));
+        float rate = call.getFloat("rate", currentRate);
+        boolean loopCue = Boolean.TRUE.equals(call.getBoolean("loopCue", false));
+        boolean useNativeAudio = Boolean.TRUE.equals(call.getBoolean("useNativeAudio", false));
+        currentRate = rate;
 
-        MediaPlayer mp = new MediaPlayer();
-        mp.setAudioAttributes(buildMediaAttributes());
-        mp.setOnErrorListener((player, what, extra) -> {
-            lastMediaError = "MediaPlayer error (" + what + ", " + extra + ")";
-            synchronized (mediaLock) {
-                mediaPrepared = false;
-            }
-            return true;
-        });
-        mp.setDataSource(cachedFile.getAbsolutePath());
-        mp.prepare();
-
-        float vol = isMuted ? 0.0f : 1.0f;
-        mp.setVolume(vol, vol);
-        mediaPlayer = mp;
-        loadedAssetPath = normalized;
-        mediaPrepared = true;
-        appliedRate = 1.0f;
-    }
-
-    private void applyRateLocked(float rate) {
-        currentRate = Math.max(0.5f, Math.min(2.0f, rate));
-        if (mediaPlayer == null || !mediaPrepared) {
-            return;
-        }
-        if (Math.abs(currentRate - appliedRate) < 0.01f) {
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            try {
-                boolean wasPlaying = mediaPlayer.isPlaying();
-                PlaybackParams params = mediaPlayer.getPlaybackParams();
-                params.setSpeed(currentRate);
-                mediaPlayer.setPlaybackParams(params);
-                appliedRate = currentRate;
-                if (!wasPlaying && mediaPlayer.isPlaying()) {
-                    mediaPlayer.pause();
+        EchoFrameMediaService.CueItem[] cueArray = null;
+        JSArray rawCues = call.getArray("cues");
+        if (rawCues != null) {
+            int len = rawCues.length();
+            cueArray = new EchoFrameMediaService.CueItem[len];
+            for (int i = 0; i < len; i++) {
+                JSONObject obj = rawCues.optJSONObject(i);
+                if (obj != null) {
+                    cueArray[i] = new EchoFrameMediaService.CueItem(
+                        obj.optLong("s", 0L),
+                        obj.optLong("e", 0L),
+                        obj.optString("en", ""),
+                        obj.optString("zh", "")
+                    );
+                } else {
+                    cueArray[i] = new EchoFrameMediaService.CueItem(0L, 0L, "", "");
                 }
-            } catch (Exception ignored) {
-                // Keep playing at current rate if device rejects playback params
             }
         }
+
+        File cached = getCourseMediaFile(courseId, false);
+        String localMediaPath = (cached.exists() && cached.length() > 1024) ? cached.getAbsolutePath() : "";
+
+        EchoFrameMediaService.updateSessionMetadata(
+            getContext(),
+            courseId,
+            title,
+            positionMs,
+            playing,
+            rate,
+            loopCue,
+            useNativeAudio,
+            localMediaPath,
+            cueArray
+        );
+        call.resolve();
     }
+
+    @PluginMethod
+    public void syncPlaybackHeartbeat(PluginCall call) {
+        long positionMs = call.getLong("positionMs", 0L);
+        boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", false));
+        float rate = call.getFloat("rate", currentRate);
+        int cueIndex = call.getInt("cueIndex", -1);
+        currentRate = rate;
+        EchoFrameMediaService.updateHeartbeat(positionMs, playing, rate, cueIndex);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void hasCachedMedia(PluginCall call) {
+        String courseId = call.getString("courseId", "");
+        File f = getCourseMediaFile(courseId, false);
+        boolean exists = f.exists() && f.length() > 1024;
+        JSObject ret = new JSObject();
+        ret.put("cached", exists);
+        ret.put("size", exists ? f.length() : 0L);
+        ret.put("path", exists ? f.getAbsolutePath() : "");
+        if (exists) {
+            EchoFrameMediaService.setCachedMediaPath(courseId, f.getAbsolutePath());
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void beginMediaCache(PluginCall call) {
+        String courseId = call.getString("courseId", "");
+        try {
+            File tmp = getCourseMediaFile(courseId, true);
+            if (tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            call.resolve();
+        } catch (Throwable e) {
+            call.reject("beginMediaCache failed: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void appendMediaChunk(PluginCall call) {
+        String courseId = call.getString("courseId", "");
+        String dataBase64 = call.getString("dataBase64", "");
+        if (dataBase64 == null || dataBase64.isEmpty()) {
+            call.resolve();
+            return;
+        }
+        try {
+            byte[] bytes = Base64.decode(dataBase64, Base64.DEFAULT);
+            File tmp = getCourseMediaFile(courseId, true);
+            try (FileOutputStream out = new FileOutputStream(tmp, true)) {
+                out.write(bytes);
+            }
+            call.resolve();
+        } catch (Throwable e) {
+            call.reject("appendMediaChunk failed: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void finishMediaCache(PluginCall call) {
+        String courseId = call.getString("courseId", "");
+        try {
+            File tmp = getCourseMediaFile(courseId, true);
+            File target = getCourseMediaFile(courseId, false);
+            if (!tmp.exists() || tmp.length() <= 0) {
+                call.reject("finishMediaCache: empty temp file");
+                return;
+            }
+            if (target.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                target.delete();
+            }
+            if (!tmp.renameTo(target)) {
+                call.reject("finishMediaCache: rename failed");
+                return;
+            }
+            EchoFrameMediaService.setCachedMediaPath(courseId, target.getAbsolutePath());
+            JSObject ret = new JSObject();
+            ret.put("cached", true);
+            ret.put("size", target.length());
+            ret.put("path", target.getAbsolutePath());
+            call.resolve(ret);
+        } catch (Throwable e) {
+            call.reject("finishMediaCache failed: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void deleteCachedMedia(PluginCall call) {
+        String courseId = call.getString("courseId", "");
+        try {
+            File target = getCourseMediaFile(courseId, false);
+            File tmp = getCourseMediaFile(courseId, true);
+            if (target.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                target.delete();
+            }
+            if (tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        } catch (Throwable ignored) {
+            // Best-effort cleanup
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void getBackgroundState(PluginCall call) {
+        Object[] st = EchoFrameMediaService.getNativeStatus();
+        JSObject ret = new JSObject();
+        ret.put("ready", (Boolean) st[0]);
+        ret.put("playing", (Boolean) st[1]);
+        ret.put("positionMs", (Integer) st[2]);
+        ret.put("durationMs", (Integer) st[3]);
+        ret.put("lastError", (String) st[5]);
+        ret.put("inBackgroundHandoff", (Boolean) st[6]);
+        ret.put("courseId", (String) st[7]);
+        call.resolve(ret);
+    }
+
+    // ---- Existing Diagnostics, Beep, Bundled Asset Playback & TTS API ----
 
     @PluginMethod
     public void requestAudioFocus(PluginCall call) {
@@ -267,14 +365,13 @@ public class EchoFrameAudioPlugin extends Plugin {
     public void getAudioDiagnostics(PluginCall call) {
         JSObject ret = new JSObject();
         populateAudioInfo(ret);
-        synchronized (mediaLock) {
-            ret.put("mediaReady", mediaPrepared);
-            ret.put("mediaPlaying", mediaPlayer != null && mediaPrepared && mediaPlayer.isPlaying());
-            ret.put("positionMs", mediaPlayer != null && mediaPrepared ? mediaPlayer.getCurrentPosition() : 0);
-            ret.put("durationMs", mediaPlayer != null && mediaPrepared ? mediaPlayer.getDuration() : 0);
-            ret.put("loadedAsset", loadedAssetPath != null ? loadedAssetPath : "");
-            ret.put("lastError", lastMediaError);
-        }
+        Object[] st = EchoFrameMediaService.getNativeStatus();
+        ret.put("mediaReady", (Boolean) st[0]);
+        ret.put("mediaPlaying", (Boolean) st[1]);
+        ret.put("positionMs", (Integer) st[2]);
+        ret.put("durationMs", (Integer) st[3]);
+        ret.put("loadedAsset", (String) st[4]);
+        ret.put("lastError", (String) st[5]);
         ret.put("ttsReady", ttsReady);
         call.resolve(ret);
     }
@@ -353,124 +450,58 @@ public class EchoFrameAudioPlugin extends Plugin {
         int positionMs = call.getInt("positionMs", -1);
         float rate = call.getFloat("rate", currentRate);
         Boolean muted = call.getBoolean("muted");
+        currentRate = rate;
 
-        synchronized (mediaLock) {
-            try {
-                if (muted != null) {
-                    isMuted = muted;
-                }
-                ensureLoadedLocked(asset);
-                requestMediaAudioFocus();
-                float vol = isMuted ? 0.0f : 1.0f;
-                mediaPlayer.setVolume(vol, vol);
-                if (positionMs >= 0) {
-                    int dur = Math.max(0, mediaPlayer.getDuration());
-                    int target = Math.max(0, Math.min(dur, positionMs));
-                    int cur = mediaPlayer.getCurrentPosition();
-                    if (Math.abs(cur - target) > 140) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            mediaPlayer.seekTo(target, MediaPlayer.SEEK_CLOSEST);
-                        } else {
-                            mediaPlayer.seekTo(target);
-                        }
-                    }
-                }
-                if (!mediaPlayer.isPlaying()) {
-                    mediaPlayer.start();
-                }
-                applyRateLocked(rate);
-
-                JSObject ret = new JSObject();
-                ret.put("playing", mediaPlayer.isPlaying());
-                ret.put("durationMs", mediaPlayer.getDuration());
-                ret.put("positionMs", mediaPlayer.getCurrentPosition());
-                populateAudioInfo(ret);
-                call.resolve(ret);
-            } catch (Throwable e) {
-                lastMediaError = String.valueOf(e.getMessage());
-                call.reject("Native MediaPlayer failed: " + e.getMessage());
-            }
+        try {
+            int[] res = EchoFrameMediaService.playBundledAsset(getContext(), asset, positionMs, rate, muted);
+            JSObject ret = new JSObject();
+            ret.put("playing", res[0] == 1);
+            ret.put("durationMs", res[1]);
+            ret.put("positionMs", res[2]);
+            populateAudioInfo(ret);
+            call.resolve(ret);
+        } catch (IOException | RuntimeException e) {
+            call.reject("Native MediaPlayer failed: " + e.getMessage());
         }
     }
 
     @PluginMethod
     public void pauseAsset(PluginCall call) {
-        synchronized (mediaLock) {
-            if (mediaPlayer != null && mediaPrepared) {
-                try {
-                    if (mediaPlayer.isPlaying()) {
-                        mediaPlayer.pause();
-                    }
-                } catch (Exception ignored) {
-                    // Ignore pause error
-                }
-            }
-            abandonMediaAudioFocus();
-        }
+        EchoFrameMediaService.pauseNativePlayback();
         call.resolve();
     }
 
     @PluginMethod
     public void seekAsset(PluginCall call) {
         int positionMs = call.getInt("positionMs", 0);
-        synchronized (mediaLock) {
-            if (mediaPlayer != null && mediaPrepared) {
-                int dur = Math.max(0, mediaPlayer.getDuration());
-                int target = Math.max(0, Math.min(dur, positionMs));
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        mediaPlayer.seekTo(target, MediaPlayer.SEEK_CLOSEST);
-                    } else {
-                        mediaPlayer.seekTo(target);
-                    }
-                } catch (Exception ignored) {
-                    // Ignore seek error
-                }
-            }
-        }
+        EchoFrameMediaService.seekNativePlayback(positionMs);
         call.resolve();
     }
 
     @PluginMethod
     public void setAssetRate(PluginCall call) {
         float rate = call.getFloat("rate", 1.0f);
-        synchronized (mediaLock) {
-            applyRateLocked(rate);
-        }
+        currentRate = rate;
+        EchoFrameMediaService.setNativeRate(rate);
         call.resolve();
     }
 
     @PluginMethod
     public void setAssetMuted(PluginCall call) {
         boolean muted = Boolean.TRUE.equals(call.getBoolean("muted", false));
-        synchronized (mediaLock) {
-            isMuted = muted;
-            if (mediaPlayer != null && mediaPrepared) {
-                float vol = isMuted ? 0.0f : 1.0f;
-                mediaPlayer.setVolume(vol, vol);
-            }
-        }
+        EchoFrameMediaService.setNativeMuted(muted);
         call.resolve();
     }
 
     @PluginMethod
     public void getAssetStatus(PluginCall call) {
+        Object[] st = EchoFrameMediaService.getNativeStatus();
         JSObject ret = new JSObject();
-        synchronized (mediaLock) {
-            if (mediaPlayer != null && mediaPrepared) {
-                ret.put("ready", true);
-                ret.put("playing", mediaPlayer.isPlaying());
-                ret.put("positionMs", mediaPlayer.getCurrentPosition());
-                ret.put("durationMs", mediaPlayer.getDuration());
-                ret.put("lastError", lastMediaError);
-            } else {
-                ret.put("ready", false);
-                ret.put("playing", false);
-                ret.put("positionMs", 0);
-                ret.put("durationMs", 0);
-                ret.put("lastError", lastMediaError);
-            }
-        }
+        ret.put("ready", (Boolean) st[0]);
+        ret.put("playing", (Boolean) st[1]);
+        ret.put("positionMs", (Integer) st[2]);
+        ret.put("durationMs", (Integer) st[3]);
+        ret.put("lastError", (String) st[5]);
         call.resolve(ret);
     }
 
@@ -517,9 +548,7 @@ public class EchoFrameAudioPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        synchronized (mediaLock) {
-            releasePlayerLocked();
-        }
+        EchoFrameMediaService.setEventListener(null);
         synchronized (ttsLock) {
             ttsReady = false;
             if (tts != null) {

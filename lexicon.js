@@ -571,11 +571,97 @@ window.EchoFrameCore = (() => {
     });
   }
 
+  const VOCAB_LEVELS = [
+    { id: "all", label: "全部生词（初学）", shortLabel: "全部生词", maxHiddenTier: 0 },
+    { id: "zk", label: "初中以上（过滤中考词）", shortLabel: "初中以上", maxHiddenTier: 1 },
+    { id: "gk", label: "高中以上（过滤中高考词）", shortLabel: "高中以上", maxHiddenTier: 2 },
+    { id: "cet4", label: "四级以上（过滤四级及以下）", shortLabel: "四级以上", maxHiddenTier: 3 },
+    { id: "cet6", label: "六级/考研以上（留托福雅思+）", shortLabel: "六级以上", maxHiddenTier: 4 },
+    { id: "ielts", label: "托福雅思以上（仅留GRE/专业词）", shortLabel: "雅思以上", maxHiddenTier: 5 }
+  ];
+
+  const LEVEL_THRESHOLD_MAP = new Map(VOCAB_LEVELS.map((l) => [l.id, l.maxHiddenTier]));
+
   /**
-   * Extract contextual vocabulary list from cues using local offline lexicon & frequency filter.
-   * Excludes any word marked in knownWordsSet (熟词本). Zero AI required.
+   * Compute a word's easiest/lowest exam tier from its ECDICT tag string.
+   * 1=zk(中考), 2=gk(高考), 3=cet4(四级), 4=cet6/ky(六级/考研), 5=toefl/ielts(托福/雅思), 6=gre/高阶专业词
    */
-  function extractVocabulary(cues, customNotes = {}, savedWordsSet = new Set(), knownWordsSet = new Set()) {
+  function getWordMinTier(tag) {
+    if (!tag) return 6;
+    const parts = String(tag).trim().split(/\s+/);
+    let minTier = 6;
+    for (let i = 0; i < parts.length; i++) {
+      const t = parts[i];
+      if (t === "zk") return 1;
+      if (t === "gk" && minTier > 2) minTier = 2;
+      else if (t === "cet4" && minTier > 3) minTier = 3;
+      else if ((t === "cet6" || t === "ky") && minTier > 4) minTier = 4;
+      else if ((t === "toefl" || t === "ielts") && minTier > 5) minTier = 5;
+    }
+    return minTier;
+  }
+
+  function getEffectiveWordMinTier(clean, dictHit) {
+    ensureCoreDictLoaded();
+    let best = getWordMinTier(dictHit ? dictHit.tag : "");
+    if (best <= 1) return 1;
+
+    const considerWord = (w) => {
+      if (!w || !coreDictMap) return;
+      const entry = coreDictMap.get(w);
+      if (entry && entry.tag) {
+        const t = getWordMinTier(entry.tag);
+        if (t < best) best = t;
+      }
+    };
+
+    if (dictHit && dictHit.lemma && dictHit.lemma !== clean) {
+      considerWord(dictHit.lemma);
+    }
+    if (coreLemmaMap && coreLemmaMap.has(clean)) {
+      considerWord(coreLemmaMap.get(clean));
+    }
+    // Check base stems for inflected standalone entries (e.g. stealing->steal, allowed->allow, bones->bone, frankly->frank)
+    if (clean.endsWith("ies") && clean.length > 4) considerWord(clean.slice(0, -3) + "y");
+    if (clean.endsWith("es") && clean.length > 4) considerWord(clean.slice(0, -2));
+    if (clean.endsWith("s") && clean.length > 3) considerWord(clean.slice(0, -1));
+    if (clean.endsWith("ing") && clean.length > 5) {
+      considerWord(clean.slice(0, -3));
+      considerWord(clean.slice(0, -3) + "e");
+      if (clean.length > 6 && clean[clean.length - 4] === clean[clean.length - 5]) {
+        considerWord(clean.slice(0, -4));
+      }
+    }
+    if (clean.endsWith("ed") && clean.length > 4) {
+      considerWord(clean.slice(0, -2));
+      considerWord(clean.slice(0, -1));
+      if (clean.length > 5 && clean[clean.length - 3] === clean[clean.length - 4]) {
+        considerWord(clean.slice(0, -3));
+      }
+    }
+    if (clean.endsWith("ly") && clean.length > 4) considerWord(clean.slice(0, -2));
+
+    return best;
+  }
+
+  function isWordFilteredByLevel(tag, levelId = "all", clean = "", dictHit = null) {
+    const threshold = LEVEL_THRESHOLD_MAP.get(levelId) || 0;
+    if (threshold <= 0) return false;
+    const tier = clean ? getEffectiveWordMinTier(clean, dictHit || { tag }) : getWordMinTier(tag);
+    return tier <= threshold;
+  }
+
+  /**
+   * Extract contextual vocabulary list from cues using local offline lexicon,
+   * user proficiency level filter, and knownWordsSet (熟词本). Zero AI required.
+   */
+  function extractVocabulary(
+    cues,
+    customNotes = {},
+    savedWordsSet = new Set(),
+    knownWordsSet = new Set(),
+    vocabLevel = "all"
+  ) {
     const entries = new Map();
 
     cues.forEach((cue, cueIndex) => {
@@ -590,10 +676,16 @@ window.EchoFrameCore = (() => {
         if (knownWordsSet.has(key)) return;
 
         const isSaved = savedWordsSet.has(key) || savedWordsSet.has(clean);
+        const hasCustomNote = Boolean(customNotes[key] || customNotes[clean]);
         // Include if in offline lexicon, saved by user, or a notable 7+ letter word
         const isNotableUnknown = !dictHit && clean.length >= 7 && !/^[A-Z]/.test(w.text);
 
         if (!dictHit && !isSaved && !isNotableUnknown) return;
+
+        // Filter out simpler words below the user's selected English level (never hide explicitly saved/noted words)
+        if (!isSaved && !hasCustomNote && dictHit && isWordFilteredByLevel(dictHit.tag, vocabLevel, clean, dictHit)) {
+          return;
+        }
 
         const occurrence = {
           cueId: cueIndex,
@@ -637,8 +729,11 @@ window.EchoFrameCore = (() => {
   return {
     STOP_WORDS,
     OFFLINE_LEXICON,
+    VOCAB_LEVELS,
     normalizeWord,
     lookupLexicon,
+    getWordMinTier,
+    isWordFilteredByLevel,
     formatTime,
     parseTimestamp,
     computeWordTimings,
